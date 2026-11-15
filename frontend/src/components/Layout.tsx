@@ -28,7 +28,7 @@ export function Layout() {
         </div>
         <nav>
           {NAV.map((item) => (
-            <NavLink key={item.to} to={item.to} className={({ isActive }) => (isActive ? 'active' : '')}>
+            <NavLink key={item.to} to={item.to} className={({ isActive }: { isActive: boolean }) => (isActive ? 'active' : '')}>
               <span style={{ marginRight: 8 }}>{item.icon}</span>
               {item.label}
             </NavLink>

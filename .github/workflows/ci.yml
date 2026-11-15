@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Dummy values for `docker compose config`/build — the compose file requires
+# JWT_SECRET/ENCRYPTION_KEY/ADMIN_PASSWORD/DOCKER_GROUP_GID via `${VAR:?}`.
+# Real secrets are never stored here.
+env:
+  JWT_SECRET: ci-only-dummy-secret-do-not-use
+  ENCRYPTION_KEY: 0000000000000000000000000000000000000000000000000000000000000000
+  ADMIN_PASSWORD: Ci-Test-Password-123!
+  POSTGRES_PASSWORD: homelab
+  DOCKER_GROUP_GID: "104"
+
+jobs:
+  backend:
+    name: Backend (typecheck + tests + build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck --workspace backend
+      - name: Tests
+        run: npm test --workspace backend
+      - name: Build
+        run: npm run build --workspace backend
+
+  frontend:
+    name: Frontend (typecheck + build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck --workspace frontend
+      - name: Build
+        run: npm run build --workspace frontend
+
+  agent:
+    name: Agent (typecheck + build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck --workspace agent
+      - name: Build
+        run: npm run build --workspace agent
+
+  compose:
+    name: Compose (config + image build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate compose file
+        run: docker compose config --quiet
+      - name: Build backend image
+        run: docker compose build backend
+      - name: Build frontend image
+        run: docker compose build frontend

@@ -1,5 +1,8 @@
 # HomeLab Control Plane
 
+[![CI](https://github.com/ImuneleNex/HomeLab-Control-Plane/actions/workflows/ci.yml/badge.svg)](https://github.com/ImuneleNex/HomeLab-Control-Plane/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Самохостинговая панель управления для домашнего сервера: мониторинг, сетевое
 обнаружение, интерактивная топология сети, управление Docker, метрики хостов,
 хранилище (SMART), оповещения и автоматизация — всё в одном веб-интерфейсе на
