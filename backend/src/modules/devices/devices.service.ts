@@ -2,7 +2,8 @@ import type { Db } from '../../db/index.js';
 import { nowIso } from '../../db/index.js';
 import type { EventsService } from '../events/events.service.js';
 import { lookupVendor, normalizeMac } from '../../discovery/oui.js';
-import { inferDeviceType, inferOs } from '../../discovery/inference.js';
+import { classifyDevice } from '../../discovery/classify.js';
+import { inferOs } from '../../discovery/inference.js';
 import type { DiscoveredDevice, DeviceStatus, DeviceType } from '../../discovery/types.js';
 import { PingProbe } from '../../discovery/ping.js';
 import { SystemExecutor } from '../../discovery/executor.js';
@@ -23,6 +24,10 @@ export interface DeviceRecord {
   notes: string;
   isManaged: boolean;
   isMonitored: boolean;
+  model: string;
+  typeSource: string;
+  typeConfidence: number;
+  subnet: string;
   metadata: Record<string, unknown>;
   firstSeenAt: string | null;
   lastSeenAt: string | null;
@@ -37,6 +42,7 @@ export interface CreateDeviceInput {
   hostname?: string;
   deviceType?: DeviceType;
   os?: string;
+  model?: string;
   notes?: string;
   isManaged?: boolean;
   isMonitored?: boolean;
@@ -50,7 +56,9 @@ export interface DeviceUpdateInput {
   deviceType?: DeviceType;
   os?: string;
   vendor?: string;
+  model?: string;
   notes?: string;
+  subnet?: string;
   isManaged?: boolean;
   isMonitored?: boolean;
 }
@@ -79,6 +87,9 @@ export class DevicesService {
              hostname = CASE WHEN ? = '' THEN hostname ELSE ? END,
              vendor = CASE WHEN ? = '' THEN vendor ELSE ? END,
              device_type = ?, os = ?, status = ?, last_seen_at = ?,
+             model = CASE WHEN ? = '' THEN model ELSE ? END,
+             type_source = CASE WHEN ? = 'unknown' THEN type_source ELSE ? END,
+             type_confidence = CASE WHEN ? = 0 THEN type_confidence ELSE ? END,
              metadata = ?, updated_at = ?
            WHERE id = ?`,
           [
@@ -89,6 +100,12 @@ export class DevicesService {
             d.os,
             d.status,
             now,
+            d.model ?? '',
+            d.model ?? '',
+            d.typeSource ?? 'unknown',
+            d.typeSource ?? 'unknown',
+            d.typeConfidence ?? 0,
+            d.typeConfidence ?? 0,
             JSON.stringify(d.metadata),
             now,
             existing.id,
@@ -99,8 +116,9 @@ export class DevicesService {
         await this.db.execute(
           `INSERT INTO devices
              (name, ip, mac, hostname, vendor, device_type, os, status, source,
-              is_managed, is_monitored, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'discovered', 0, 0, ?, ?, ?, ?, ?, ?)`,
+              is_managed, is_monitored, model, type_source, type_confidence,
+              metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'discovered', 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             d.hostname || d.ip,
             d.ip,
@@ -110,6 +128,9 @@ export class DevicesService {
             d.deviceType,
             d.os,
             d.status,
+            d.model ?? '',
+            d.typeSource ?? 'unknown',
+            d.typeConfidence ?? 0,
             JSON.stringify(d.metadata),
             now,
             now,
@@ -137,14 +158,19 @@ export class DevicesService {
     const mac = input.mac ? normalizeMac(input.mac) ?? input.mac.toLowerCase() : '';
     const vendor = input.mac ? lookupVendor(mac) : '';
     const hostname = input.hostname ?? '';
-    const deviceType = input.deviceType ?? inferDeviceType(vendor, hostname);
-    const os = input.os ?? inferOs(vendor, hostname);
+    const classification = classifyDevice({ vendor, hostname });
+    const deviceType = input.deviceType ?? classification.deviceType;
+    const os = input.os ?? (classification.os || inferOs(vendor, hostname));
+    const model = input.model ?? classification.model;
+    const typeSource = input.deviceType ? 'manual' : classification.typeSource;
+    const typeConfidence = input.deviceType ? 1 : classification.confidence;
     const now = nowIso();
     const rows = await this.db.query<{ id: number }>(
       `INSERT INTO devices
          (name, ip, mac, hostname, vendor, device_type, os, status, source,
-          is_managed, is_monitored, notes, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'unknown', 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+          is_managed, is_monitored, model, type_source, type_confidence,
+          notes, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'unknown', 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
       [
         input.name ?? hostname ?? ip,
         ip,
@@ -155,6 +181,9 @@ export class DevicesService {
         os,
         input.isManaged ? 1 : 0,
         input.isMonitored ? 1 : 0,
+        model,
+        typeSource,
+        typeConfidence,
         input.notes ?? '',
         JSON.stringify({}),
         null,
@@ -209,7 +238,8 @@ export class DevicesService {
     const offset = filters.offset ?? 0;
     const rows = await this.db.query<Record<string, unknown>>(
       `SELECT id, name, ip, mac, hostname, vendor, device_type, os, status, source,
-              is_managed, is_monitored, notes, metadata, first_seen_at, last_seen_at, created_at, updated_at
+              is_managed, is_monitored, model, type_source, type_confidence, subnet,
+              notes, metadata, first_seen_at, last_seen_at, created_at, updated_at
        FROM devices ${whereSql} ORDER BY status DESC, ip ASC LIMIT ? OFFSET ?`,
       [...params, limit, offset],
     );
@@ -219,7 +249,8 @@ export class DevicesService {
   async get(id: number): Promise<DeviceRecord | undefined> {
     const row = await this.db.queryOne<Record<string, unknown>>(
       `SELECT id, name, ip, mac, hostname, vendor, device_type, os, status, source,
-              is_managed, is_monitored, notes, metadata, first_seen_at, last_seen_at, created_at, updated_at
+              is_managed, is_monitored, model, type_source, type_confidence, subnet,
+              notes, metadata, first_seen_at, last_seen_at, created_at, updated_at
        FROM devices WHERE id = ?`,
       [id],
     );
@@ -228,7 +259,7 @@ export class DevicesService {
 
   async getByIp(ip: string): Promise<DeviceRecord | undefined> {
     const row = await this.db.queryOne<Record<string, unknown>>(
-      'SELECT id, name, ip, mac, hostname, vendor, device_type, os, status, source, is_managed, is_monitored, notes, metadata, first_seen_at, last_seen_at, created_at, updated_at FROM devices WHERE ip = ?',
+      'SELECT id, name, ip, mac, hostname, vendor, device_type, os, status, source, is_managed, is_monitored, model, type_source, type_confidence, subnet, notes, metadata, first_seen_at, last_seen_at, created_at, updated_at FROM devices WHERE ip = ?',
       [ip],
     );
     return row ? mapDevice(row) : undefined;
@@ -248,6 +279,8 @@ export class DevicesService {
     if (input.deviceType !== undefined) { sets.push('device_type = ?'); params.push(input.deviceType); }
     if (input.os !== undefined) { sets.push('os = ?'); params.push(input.os); }
     if (input.vendor !== undefined) { sets.push('vendor = ?'); params.push(input.vendor); }
+    if (input.model !== undefined) { sets.push('model = ?'); params.push(input.model); }
+    if (input.subnet !== undefined) { sets.push('subnet = ?'); params.push(input.subnet); }
     if (input.notes !== undefined) { sets.push('notes = ?'); params.push(input.notes); }
     if (input.isManaged !== undefined) { sets.push('is_managed = ?'); params.push(input.isManaged ? 1 : 0); }
     if (input.isMonitored !== undefined) { sets.push('is_monitored = ?'); params.push(input.isMonitored ? 1 : 0); }
@@ -348,6 +381,10 @@ function mapDevice(row: Record<string, unknown>): DeviceRecord {
     notes: String(row.notes ?? ''),
     isManaged: Boolean(row.is_managed),
     isMonitored: Boolean(row.is_monitored),
+    model: String(row.model ?? ''),
+    typeSource: String(row.type_source ?? 'unknown'),
+    typeConfidence: Number(row.type_confidence ?? 0),
+    subnet: String(row.subnet ?? ''),
     metadata: safeJson(String(row.metadata ?? '')),
     firstSeenAt: row.first_seen_at ? String(row.first_seen_at) : null,
     lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,

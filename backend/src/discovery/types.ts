@@ -1,14 +1,17 @@
 export type DeviceType =
   | 'router'
   | 'switch'
+  | 'firewall'
   | 'server'
-  | 'workstation'
   | 'nas'
-  | 'iot'
-  | 'printer'
-  | 'phone'
+  | 'workstation'
   | 'laptop'
-  | 'tablet'
+  | 'smartphone'
+  | 'printer'
+  | 'ap'
+  | 'iot'
+  | 'camera'
+  | 'vm'
   | 'unknown';
 
 export type DeviceStatus = 'online' | 'offline' | 'unknown';
@@ -22,6 +25,10 @@ export interface DiscoveredDevice {
   os: string;
   status: DeviceStatus;
   latencyMs: number | null;
+  /** Classification provenance (method) and confidence. */
+  model?: string;
+  typeSource?: string;
+  typeConfidence?: number;
   /** Extra facts gathered from SNMP/LLDP etc. */
   metadata: Record<string, unknown>;
 }

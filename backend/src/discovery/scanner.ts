@@ -4,7 +4,8 @@ import { PingProbe, expandCidr } from './ping.js';
 import { ArpTable } from './arp.js';
 import { reverseLookupMany } from './dns.js';
 import { SnmpProbe, type SnmpOptions } from './snmp.js';
-import { inferDeviceType, inferOs } from './inference.js';
+import { classifyDevice } from './classify.js';
+import { inferOs } from './inference.js';
 import { lookupVendor } from './oui.js';
 import type { DiscoveredDevice, ScanCapabilities, ScanOptions } from './types.js';
 import { logger } from '../logger.js';
@@ -79,20 +80,29 @@ export class NetworkScanner {
     const devices: DiscoveredDevice[] = [];
     for (const ip of alive) {
       const mac = macByIp.get(ip) ?? '';
-      const hostname = hostnames.get(ip) ?? snmpFacts.get(ip)?.sysName ?? '';
-      const vendor = mac ? lookupVendor(mac) : snmpFacts.get(ip)?.vendor ?? '';
-      const type = inferDeviceType(vendor, hostname);
+      const snmp = snmpFacts.get(ip);
+      const hostname = hostnames.get(ip) ?? snmp?.sysName ?? '';
+      const vendor = mac ? lookupVendor(mac) : snmp?.vendor ?? '';
+      const classification = classifyDevice({
+        vendor,
+        hostname,
+        sysDescr: snmp?.sysDescr,
+        sysObjectID: snmp?.sysObjectID,
+      });
       devices.push({
         ip,
         mac,
         hostname,
-        vendor,
-        deviceType: type,
-        os: inferOs(vendor, hostname),
+        vendor: classification.vendor || vendor,
+        deviceType: classification.deviceType,
+        os: classification.os || inferOs(vendor, hostname),
         status: 'online',
         latencyMs: pingResults.get(ip)?.latencyMs ?? null,
+        model: classification.model,
+        typeSource: classification.typeSource,
+        typeConfidence: classification.confidence,
         metadata: {
-          snmp: snmpFacts.get(ip) ?? undefined,
+          snmp: snmp ?? undefined,
           scanCidr: cidr,
         },
       });
@@ -118,4 +128,4 @@ export class NetworkScanner {
   }
 }
 
-export { lookupVendor, inferDeviceType, inferOs };
+export { lookupVendor, inferOs, classifyDevice };

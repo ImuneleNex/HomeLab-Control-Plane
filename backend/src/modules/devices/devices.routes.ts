@@ -2,9 +2,10 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { DevicesService } from './devices.service.js';
 import { auditRequest, authUser } from '../../plugins/auth.js';
+import { DEVICE_TYPES } from '../../discovery/classify.js';
 import type { DeviceType } from '../../discovery/types.js';
 
-const deviceTypes: DeviceType[] = ['router', 'switch', 'server', 'workstation', 'nas', 'iot', 'printer', 'phone', 'laptop', 'tablet', 'unknown'];
+const deviceTypes: DeviceType[] = DEVICE_TYPES;
 
 const createSchema = z.object({
   name: z.string().min(1).max(128).optional(),
@@ -13,6 +14,7 @@ const createSchema = z.object({
   hostname: z.string().max(255).optional(),
   deviceType: z.enum(deviceTypes as [DeviceType, ...DeviceType[]]).optional(),
   os: z.string().max(64).optional(),
+  model: z.string().max(128).optional(),
   notes: z.string().max(1000).optional(),
   isManaged: z.boolean().optional(),
   isMonitored: z.boolean().optional(),
@@ -26,6 +28,8 @@ const updateSchema = z.object({
   deviceType: z.enum(deviceTypes as [DeviceType, ...DeviceType[]]).optional(),
   os: z.string().max(64).optional(),
   vendor: z.string().max(128).optional(),
+  model: z.string().max(128).optional(),
+  subnet: z.string().max(64).optional(),
   notes: z.string().max(1000).optional(),
   isManaged: z.boolean().optional(),
   isMonitored: z.boolean().optional(),
