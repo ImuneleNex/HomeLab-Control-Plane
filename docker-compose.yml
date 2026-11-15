@@ -1,0 +1,80 @@
+# ─────────────────────────────────────────────────────────────
+# HomeLab Control Plane — full stack
+#   docker compose up -d --build
+# Copy .env.example → .env and fill in JWT_SECRET, ENCRYPTION_KEY,
+# ADMIN_PASSWORD before starting.
+# ─────────────────────────────────────────────────────────────
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: homelab-postgres
+    environment:
+      POSTGRES_USER: homelab
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-homelab}
+      POSTGRES_DB: homelab
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U homelab -d homelab"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    networks: [homelab]
+
+  backend:
+    build: ./backend
+    container_name: homelab-backend
+    environment:
+      NODE_ENV: production
+      API_HOST: 0.0.0.0
+      API_PORT: 8080
+      DB_DRIVER: postgres
+      DATABASE_URL: postgres://homelab:${POSTGRES_PASSWORD:-homelab}@postgres:5432/homelab
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required (openssl rand -hex 32)}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is required (64 hex chars)}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required (min 8 chars)}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      DISCOVERY_SUBNETS: ${DISCOVERY_SUBNETS:-192.168.1.0/24}
+      DISCOVERY_PING_TIMEOUT_MS: 400
+      DISCOVERY_CONCURRENCY: 50
+      METRICS_RETENTION_DAYS: 14
+      METRICS_POLL_INTERVAL_MS: 15000
+      ALERT_EVALUATION_INTERVAL_MS: 15000
+      LOG_LEVEL: info
+      LOG_PRETTY: 'true'
+      DOCKER_SOCKET_PATH: /var/run/docker.sock
+    ports:
+      - "${API_PORT:-8080}:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    # The backend runs as an unprivileged `node` user; add the host's docker
+    # group GID as a supplementary group so it can talk to the mounted socket.
+    # Find yours with: stat -c '%g' /var/run/docker.sock
+    group_add:
+      - "${DOCKER_GROUP_GID:?DOCKER_GROUP_GID is required (stat -c '%g' /var/run/docker.sock)}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [homelab]
+
+  frontend:
+    build: ./frontend
+    container_name: homelab-frontend
+    # The nginx container serves the SPA and reverse-proxies /api (HTTP + WS)
+    # to the backend service, so no build-time API URL is needed.
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+    networks: [homelab]
+
+volumes:
+  pgdata:
+
+networks:
+  homelab:

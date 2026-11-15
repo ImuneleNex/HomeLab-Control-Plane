@@ -1,0 +1,676 @@
+import type { Db } from '../../db/index.js';
+import { nowIso } from '../../db/index.js';
+import type { EventsService } from '../events/events.service.js';
+import { MetricsService } from '../monitoring/metrics.service.js';
+import { DevicesService } from '../devices/devices.service.js';
+import { StorageService } from '../storage/storage.service.js';
+import { encryptSecret, decryptSecret } from '../../security/encryption.js';
+import { assertSafeUrl } from '../../security/ssrf.js';
+import { logger } from '../../logger.js';
+
+export type AlertSeverity = 'info' | 'warning' | 'critical';
+export type AlertStatus = 'open' | 'acknowledged' | 'resolved';
+
+export interface AlertRule {
+  id: number;
+  name: string;
+  description: string;
+  severity: AlertSeverity;
+  condition: Record<string, unknown>;
+  enabled: boolean;
+  cooldownSeconds: number;
+  throttleSeconds: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AlertRecord {
+  id: number;
+  ruleId: number | null;
+  sourceType: string;
+  sourceId: number | null;
+  message: string;
+  severity: AlertSeverity;
+  status: AlertStatus;
+  firstOccurredAt: string;
+  lastOccurredAt: string;
+  resolvedAt: string | null;
+  occurrenceCount: number;
+  data: Record<string, unknown>;
+}
+
+export interface NotificationChannelRecord {
+  id: number;
+  name: string;
+  type: 'telegram' | 'webhook';
+  config: Record<string, unknown>;
+  enabled: boolean;
+}
+
+export type ChannelType = 'telegram' | 'webhook';
+
+export interface ChannelInput {
+  name: string;
+  type: ChannelType;
+  config: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+type ConditionResult = Array<{
+  sourceType: string;
+  sourceId: number | string | null;
+  message: string;
+  data: Record<string, unknown>;
+}>;
+
+/**
+ * Alerting: rules, alert lifecycle, notification channels and the
+ * periodic condition evaluator.
+ */
+export class AlertsService {
+  private sustained = new Map<string, number>(); // conditionKey -> startedAt ms
+
+  constructor(
+    private db: Db,
+    private events: EventsService,
+    private metrics: MetricsService,
+    private devices: DevicesService,
+    private storage: StorageService,
+  ) {}
+
+  // ---------- Rules ----------
+
+  async listRules(): Promise<AlertRule[]> {
+    const rows = await this.db.query<Record<string, unknown>>(
+      'SELECT id, name, description, severity, condition, enabled, cooldown_seconds, throttle_seconds, created_at, updated_at FROM alert_rules ORDER BY id',
+    );
+    return rows.map(mapRule);
+  }
+
+  async createRule(input: {
+    name: string;
+    description?: string;
+    severity: AlertSeverity;
+    condition: Record<string, unknown>;
+    enabled?: boolean;
+    cooldownSeconds?: number;
+    throttleSeconds?: number;
+  }): Promise<AlertRule> {
+    validateCondition(input.condition);
+    const now = nowIso();
+    const rows = await this.db.query<{ id: number }>(
+      `INSERT INTO alert_rules (name, description, severity, condition, enabled, cooldown_seconds, throttle_seconds, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+      [
+        input.name,
+        input.description ?? '',
+        input.severity,
+        JSON.stringify(input.condition),
+        input.enabled === false ? 0 : 1,
+        input.cooldownSeconds ?? 300,
+        input.throttleSeconds ?? 60,
+        now,
+        now,
+      ],
+    );
+    return (await this.getRule(Number(rows[0]?.id)))!;
+  }
+
+  async updateRule(id: number, patch: Partial<Parameters<AlertsService['createRule']>[0]>): Promise<AlertRule | undefined> {
+    if (patch.condition) validateCondition(patch.condition);
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    for (const [key, value] of Object.entries({
+      name: patch.name,
+      description: patch.description,
+      severity: patch.severity,
+      condition: patch.condition ? JSON.stringify(patch.condition) : undefined,
+      enabled: patch.enabled === undefined ? undefined : patch.enabled ? 1 : 0,
+      cooldownSeconds: patch.cooldownSeconds,
+      throttleSeconds: patch.throttleSeconds,
+    })) {
+      if (value !== undefined) {
+        sets.push(`${snake(key)} = ?`);
+        params.push(value);
+      }
+    }
+    if (sets.length === 0) return this.getRule(id);
+    sets.push('updated_at = ?');
+    params.push(nowIso());
+    params.push(id);
+    await this.db.execute(`UPDATE alert_rules SET ${sets.join(', ')} WHERE id = ?`, params);
+    return this.getRule(id);
+  }
+
+  async deleteRule(id: number): Promise<boolean> {
+    const result = await this.db.execute('DELETE FROM alert_rules WHERE id = ?', [id]);
+    if (result.changes > 0) {
+      await this.db.execute('UPDATE alerts SET rule_id = NULL WHERE rule_id = ?', [id]);
+    }
+    return result.changes > 0;
+  }
+
+  async getRule(id: number): Promise<AlertRule | undefined> {
+    const row = await this.db.queryOne<Record<string, unknown>>(
+      'SELECT id, name, description, severity, condition, enabled, cooldown_seconds, throttle_seconds, created_at, updated_at FROM alert_rules WHERE id = ?',
+      [id],
+    );
+    return row ? mapRule(row) : undefined;
+  }
+
+  // ---------- Channels ----------
+
+  async listChannels(): Promise<NotificationChannelRecord[]> {
+    const rows = await this.db.query<Record<string, unknown>>(
+      'SELECT id, name, type, config, enabled FROM notification_channels ORDER BY name',
+    );
+    return rows.map((r) => ({
+      id: Number(r.id),
+      name: String(r.name),
+      type: (r.type as ChannelType) ?? 'telegram',
+      config: decryptConfig(String(r.config ?? '')),
+      enabled: Boolean(r.enabled),
+    }));
+  }
+
+  async createChannel(input: ChannelInput): Promise<NotificationChannelRecord> {
+    validateChannel(input);
+    const now = nowIso();
+    const rows = await this.db.query<{ id: number }>(
+      `INSERT INTO notification_channels (name, type, config, enabled, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
+      [
+        input.name,
+        input.type,
+        encryptSecret(JSON.stringify(input.config)),
+        input.enabled === false ? 0 : 1,
+        now,
+        now,
+      ],
+    );
+    const id = Number(rows[0]?.id);
+    return { id, name: input.name, type: input.type, config: input.config, enabled: input.enabled !== false };
+  }
+
+  async updateChannel(id: number, patch: Partial<ChannelInput>): Promise<NotificationChannelRecord | undefined> {
+    const existing = await this.getChannel(id);
+    if (!existing) return undefined;
+    const merged = { ...existing, ...patch, config: patch.config ?? existing.config };
+    validateChannel(merged);
+    await this.db.execute(
+      'UPDATE notification_channels SET name = ?, type = ?, config = ?, enabled = ?, updated_at = ? WHERE id = ?',
+      [merged.name, merged.type, encryptSecret(JSON.stringify(merged.config)), merged.enabled === false ? 0 : 1, nowIso(), id],
+    );
+    return (await this.getChannel(id))!;
+  }
+
+  async deleteChannel(id: number): Promise<boolean> {
+    const result = await this.db.execute('DELETE FROM notification_channels WHERE id = ?', [id]);
+    return result.changes > 0;
+  }
+
+  async getChannel(id: number): Promise<NotificationChannelRecord | undefined> {
+    const row = await this.db.queryOne<Record<string, unknown>>(
+      'SELECT id, name, type, config, enabled FROM notification_channels WHERE id = ?',
+      [id],
+    );
+    if (!row) return undefined;
+    return {
+      id: Number(row.id),
+      name: String(row.name),
+      type: (row.type as ChannelType) ?? 'telegram',
+      config: decryptConfig(String(row.config ?? '')),
+      enabled: Boolean(row.enabled),
+    };
+  }
+
+  /** Send a test message through a channel. */
+  async testChannel(id: number): Promise<{ ok: boolean; error?: string }> {
+    const channel = await this.getChannel(id);
+    if (!channel) return { ok: false, error: 'channel not found' };
+    try {
+      await this.sendToChannel(channel, {
+        title: 'Тест канала уведомлений',
+        severity: 'info',
+        message: 'HomeLab Control Plane — проверка канала.',
+      });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  }
+
+  // ---------- Alerts ----------
+
+  async listAlerts(filters: { status?: AlertStatus; severity?: AlertSeverity; limit?: number } = {}): Promise<AlertRecord[]> {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (filters.status) { where.push('status = ?'); params.push(filters.status); }
+    if (filters.severity) { where.push('severity = ?'); params.push(filters.severity); }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const limit = Math.min(filters.limit ?? 100, 500);
+    const rows = await this.db.query<Record<string, unknown>>(
+      `SELECT id, rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, resolved_at, occurrence_count, data
+       FROM alerts ${whereSql} ORDER BY id DESC LIMIT ?`,
+      [...params, limit],
+    );
+    return rows.map(mapAlert);
+  }
+
+  async getAlert(id: number): Promise<AlertRecord | undefined> {
+    const row = await this.db.queryOne<Record<string, unknown>>(
+      `SELECT id, rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, resolved_at, occurrence_count, data
+       FROM alerts WHERE id = ?`,
+      [id],
+    );
+    return row ? mapAlert(row) : undefined;
+  }
+
+  async acknowledgeAlert(id: number, byUserId?: number): Promise<AlertRecord | undefined> {
+    const alert = await this.getAlert(id);
+    if (!alert) return undefined;
+    if (alert.status !== 'open') return alert;
+    await this.db.execute('UPDATE alerts SET status = ?, updated_at = ? WHERE id = ?', ['acknowledged', nowIso(), id]);
+    return this.getAlert(id);
+  }
+
+  async resolveAlert(id: number): Promise<AlertRecord | undefined> {
+    const alert = await this.getAlert(id);
+    if (!alert) return undefined;
+    if (alert.status === 'resolved') return alert;
+    await this.db.execute('UPDATE alerts SET status = ?, resolved_at = ?, updated_at = ? WHERE id = ?', [
+      'resolved',
+      nowIso(),
+      nowIso(),
+      id,
+    ]);
+    await this.events.emit({
+      type: 'alert.resolved',
+      severity: 'info',
+      sourceType: 'alert',
+      sourceId: id,
+      message: `Алерт закрыт: ${alert.message}`,
+    });
+    return this.getAlert(id);
+  }
+
+  // ---------- Evaluator ----------
+
+  /** Evaluate all enabled rules against live data. Returns created alerts. */
+  async evaluateAll(): Promise<AlertRecord[]> {
+    const rules = (await this.listRules()).filter((r) => r.enabled);
+    const created: AlertRecord[] = [];
+    for (const rule of rules) {
+      try {
+        const results = await this.evaluateRule(rule);
+        for (const res of results) {
+          const alert = await this.upsertAlert(rule, res);
+          if (alert) created.push(alert);
+        }
+      } catch (err) {
+        logger.error({ rule: rule.id, err: (err as Error).message }, 'rule evaluation failed');
+      }
+    }
+    return created;
+  }
+
+  async evaluateRule(rule: AlertRule): Promise<ConditionResult> {
+    const cond = rule.condition as Record<string, any>;
+    const type = cond.type as string;
+    if (type === 'metric') return this.evalMetricRule(rule, cond);
+    if (type === 'device') return this.evalDeviceRule(rule, cond);
+    if (type === 'storage') return this.evalStorageRule(rule, cond);
+    if (type === 'docker') return this.evalDockerRule(rule, cond);
+    return [];
+  }
+
+  private async evalMetricRule(rule: AlertRule, cond: Record<string, any>): Promise<ConditionResult> {
+    const results: ConditionResult = [];
+    const hostId = Number(cond.hostId);
+    if (!hostId) return results;
+    const latest = await this.metrics.latest(hostId, [cond.metric]);
+    const sample = latest.find((m) => m.name === cond.metric && labelsMatch(m.labels, cond.labels));
+    if (!sample) return results;
+    const value = sample.value;
+    const ok = compare(value, cond.op ?? '>', Number(cond.threshold));
+    const key = `metric:${rule.id}:${hostId}:${cond.metric}:${JSON.stringify(cond.labels ?? {})}`;
+    if (ok && this.sustainedFor(key, cond.forSeconds ?? 0)) {
+      results.push({
+        sourceType: 'managed_host',
+        sourceId: hostId,
+        message: `${rule.name}: ${cond.metric} = ${value.toFixed(2)} (порог ${cond.threshold})`,
+        data: { metric: cond.metric, value, threshold: cond.threshold, hostId, labels: cond.labels },
+      });
+      this.sustained.delete(key);
+    } else if (!ok) {
+      this.sustained.delete(key);
+    }
+    return results;
+  }
+
+  private async evalDeviceRule(rule: AlertRule, cond: Record<string, any>): Promise<ConditionResult> {
+    const results: ConditionResult = [];
+    const devices = await this.devices.list({ limit: 500 });
+    const target = cond.deviceId ? devices.filter((d) => d.id === Number(cond.deviceId)) : devices;
+    const want = String(cond.state ?? 'offline'); // 'online' | 'offline'
+    for (const device of target) {
+      const matches = device.status === want;
+      const key = `device:${rule.id}:${device.id}:${want}`;
+      if (matches && this.sustainedFor(key, cond.forSeconds ?? 0)) {
+        results.push({
+          sourceType: 'device',
+          sourceId: device.id,
+          message: `${rule.name}: ${device.name || device.ip} — статус ${want}`,
+          data: { ip: device.ip, status: device.status },
+        });
+        this.sustained.delete(key);
+      } else if (!matches) {
+        this.sustained.delete(key);
+      }
+    }
+    return results;
+  }
+
+  private async evalStorageRule(rule: AlertRule, cond: Record<string, any>): Promise<ConditionResult> {
+    const results: ConditionResult = [];
+    const hostId = Number(cond.hostId);
+    const mount = String(cond.mount ?? '');
+    const metric = String(cond.metric ?? 'disk.usage_percent');
+    const hosts = hostId ? [hostId] : (await this.db.query<{ id: number }>('SELECT id FROM managed_hosts')).map((h) => Number(h.id));
+    for (const hid of hosts) {
+      const fss = await this.storage.filesystems(hid);
+      for (const fs of fss) {
+        if (mount && fs.mountPoint !== mount) continue;
+        const value =
+          metric === 'disk.usage_percent'
+            ? fs.totalBytes > 0 ? (fs.usedBytes / fs.totalBytes) * 100 : 0
+            : metric === 'free_bytes'
+              ? fs.freeBytes
+              : metric === 'used_bytes'
+                ? fs.usedBytes
+                : fs.totalBytes > 0 ? (fs.freeBytes / fs.totalBytes) * 100 : 0;
+        const ok = compare(value, cond.op ?? '>', Number(cond.threshold));
+        const key = `storage:${rule.id}:${hid}:${fs.mountPoint}`;
+        if (ok && this.sustainedFor(key, cond.forSeconds ?? 0)) {
+          results.push({
+            sourceType: 'managed_host',
+            sourceId: hid,
+            message: `${rule.name}: ${fs.mountPoint} (${metric} = ${value.toFixed(1)}, порог ${cond.threshold})`,
+            data: { mount: fs.mountPoint, metric, value, threshold: cond.threshold, hostId: hid },
+          });
+          this.sustained.delete(key);
+        } else if (!ok) {
+          this.sustained.delete(key);
+        }
+      }
+    }
+    return results;
+  }
+
+  private async evalDockerRule(rule: AlertRule, cond: Record<string, any>): Promise<ConditionResult> {
+    // Docker state checks hit the live API; failures are skipped silently.
+    const results: ConditionResult = [];
+    const hostId = Number(cond.hostId);
+    if (!hostId) return results;
+    const { DockerHostService } = await import('../docker/docker.service.js');
+    const dockerHosts = new DockerHostService(this.db, this.events);
+    try {
+      const docker = await dockerHosts.clientFor(hostId);
+      const containers = await docker.listContainers({ all: true });
+      const namePattern = cond.namePattern ? new RegExp(String(cond.namePattern)) : null;
+      const want = String(cond.state ?? 'exited');
+      for (const c of containers) {
+        const name = String((c.Names as string[])?.[0] ?? '').replace(/^\//, '');
+        if (namePattern && !namePattern.test(name)) continue;
+        const matches = String(c.State ?? '') === want;
+        const key = `docker:${rule.id}:${hostId}:${c.Id}`;
+        if (matches && this.sustainedFor(key, cond.forSeconds ?? 0)) {
+          results.push({
+            sourceType: 'docker_container',
+            sourceId: String(c.Id),
+            message: `${rule.name}: контейнер ${name} — ${want}`,
+            data: { container: name, state: c.State, hostId },
+          });
+          this.sustained.delete(key);
+        } else if (!matches) {
+          this.sustained.delete(key);
+        }
+      }
+    } catch (err) {
+      logger.debug({ rule: rule.id, err: (err as Error).message }, 'docker rule evaluation skipped');
+    }
+    return results;
+  }
+
+  /** Sustained-condition helper: returns true once the condition held for N seconds. */
+  private sustainedFor(key: string, forSeconds: number): boolean {
+    const now = Date.now();
+    const start = this.sustained.get(key);
+    if (start === undefined) {
+      this.sustained.set(key, now);
+      return false;
+    }
+    return forSeconds <= 0 || now - start >= forSeconds * 1000;
+  }
+
+  private async upsertAlert(
+    rule: AlertRule,
+    res: ConditionResult[number],
+  ): Promise<AlertRecord | undefined> {
+    const sourceId = res.sourceId === null ? null : Number(res.sourceId);
+    const now = nowIso();
+    const existing = await this.db.queryOne<{ id: number; status: string; first_occurred_at: string }>(
+      'SELECT id, status, first_occurred_at FROM alerts WHERE rule_id = ? AND source_type = ? AND source_id IS ? AND status IN (?, ?) ORDER BY id DESC LIMIT 1',
+      [rule.id, res.sourceType, sourceId, 'open', 'acknowledged'],
+    );
+    if (existing) {
+      // throttle updates to last_occurred_at
+      await this.db.execute(
+        'UPDATE alerts SET last_occurred_at = ?, occurrence_count = occurrence_count + 1 WHERE id = ?',
+        [now, existing.id],
+      );
+      return undefined;
+    }
+    // Cooldown: avoid re-creating after resolution too quickly
+    const cooldownFrom = await this.db.queryOne<{ last_occurred_at: string }>(
+      'SELECT last_occurred_at FROM alerts WHERE rule_id = ? AND source_type = ? AND source_id IS ? AND status = ? ORDER BY id DESC LIMIT 1',
+      [rule.id, res.sourceType, sourceId, 'resolved'],
+    );
+    if (cooldownFrom && Date.now() - Date.parse(cooldownFrom.last_occurred_at) < rule.cooldownSeconds * 1000) {
+      return undefined;
+    }
+    const rows = await this.db.query<{ id: number }>(
+      `INSERT INTO alerts (rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, data, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?) RETURNING id`,
+      [rule.id, res.sourceType, sourceId, res.message, rule.severity, now, now, JSON.stringify(res.data), now, now],
+    );
+    const id = Number(rows[0]?.id);
+    await this.events.emit({
+      type: 'alert.created',
+      severity: rule.severity,
+      sourceType: 'alert',
+      sourceId: id,
+      message: res.message,
+      data: res.data,
+    });
+    await this.notifyChannels({ id, message: res.message, severity: rule.severity, data: res.data });
+    return this.getAlert(id);
+  }
+
+  // ---------- Notifications ----------
+
+  async notifyChannels(alert: { id: number; message: string; severity: AlertSeverity; data?: Record<string, unknown> }): Promise<void> {
+    const channels = await this.listChannels();
+    for (const channel of channels.filter((c) => c.enabled)) {
+      try {
+        await this.sendToChannel(channel, {
+          title: `Алерт #${alert.id}`,
+          severity: alert.severity,
+          message: alert.message,
+          data: alert.data,
+        });
+        await this.db.execute('INSERT INTO notifications (alert_id, channel_id, status, sent_at) VALUES (?, ?, ?, ?)', [
+          alert.id,
+          channel.id,
+          'sent',
+          nowIso(),
+        ]);
+      } catch (err) {
+        await this.db.execute('INSERT INTO notifications (alert_id, channel_id, status, error) VALUES (?, ?, ?, ?)', [
+          alert.id,
+          channel.id,
+          'failed',
+          (err as Error).message.slice(0, 500),
+        ]);
+        logger.warn({ channel: channel.name, err: (err as Error).message }, 'notification failed');
+      }
+    }
+  }
+
+  async sendToChannel(channel: NotificationChannelRecord, payload: { title: string; severity: AlertSeverity; message: string; data?: unknown }): Promise<void> {
+    if (channel.type === 'telegram') {
+      const token = String(channel.config['botToken'] ?? '');
+      const chatId = String(channel.config['chatId'] ?? '');
+      if (!token || !chatId) throw new Error('telegram channel missing botToken/chatId');
+      const text = `⚠️ *${payload.title}*\n${payload.message}`;
+      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'Markdown' }),
+      });
+      if (!res.ok) throw new Error(`telegram API HTTP ${res.status}`);
+      return;
+    }
+    if (channel.type === 'webhook') {
+      const url = String(channel.config['url'] ?? '');
+      const check = assertSafeUrl(url);
+      if (!check.ok) throw new Error(`unsafe webhook url: ${check.reason}`);
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: payload.title, severity: payload.severity, message: payload.message, data: payload.data }),
+      });
+      if (!res.ok) throw new Error(`webhook returned HTTP ${res.status}`);
+      return;
+    }
+    throw new Error(`unsupported channel type: ${channel.type}`);
+  }
+}
+
+// ---------- helpers ----------
+
+export function validateCondition(cond: Record<string, unknown>): void {
+  const type = String(cond.type ?? '');
+  if (!['metric', 'device', 'storage', 'docker'].includes(type)) {
+    throw Object.assign(new Error('condition.type must be metric|device|storage|docker'), { statusCode: 400 });
+  }
+  if (type === 'metric' || type === 'docker') {
+    const hostId = Number(cond.hostId);
+    if (!hostId) throw Object.assign(new Error('condition.hostId is required'), { statusCode: 400 });
+  }
+  if (type === 'metric' && typeof cond.metric !== 'string') {
+    throw Object.assign(new Error('condition.metric is required'), { statusCode: 400 });
+  }
+  if ((type === 'metric' || type === 'storage') && cond.threshold === undefined) {
+    throw Object.assign(new Error('condition.threshold is required'), { statusCode: 400 });
+  }
+  if (!['>', '<', '>=', '<=', '==', '!=', 'gt', 'lt', 'gte', 'lte', 'eq', 'neq'].includes(String(cond.op ?? '>'))) {
+    throw Object.assign(new Error('invalid condition.op'), { statusCode: 400 });
+  }
+}
+
+function validateChannel(channel: ChannelInput): void {
+  if (!channel.name?.trim()) throw Object.assign(new Error('channel name required'), { statusCode: 400 });
+  if (channel.type === 'telegram' && (!channel.config['botToken'] || !channel.config['chatId'])) {
+    throw Object.assign(new Error('telegram channel requires botToken and chatId'), { statusCode: 400 });
+  }
+  if (channel.type === 'webhook') {
+    const url = String(channel.config['url'] ?? '');
+    const check = assertSafeUrl(url);
+    if (!check.ok) throw Object.assign(new Error(`invalid webhook url: ${check.reason}`), { statusCode: 400 });
+  }
+}
+
+function compare(value: number, op: string, threshold: number): boolean {
+  // Accept both symbolic ('>') and word ('gt') operators.
+  switch (op) {
+    case '>':
+    case 'gt':
+      return value > threshold;
+    case '<':
+    case 'lt':
+      return value < threshold;
+    case '>=':
+    case 'gte':
+      return value >= threshold;
+    case '<=':
+    case 'lte':
+      return value <= threshold;
+    case '==':
+    case 'eq':
+      return value === threshold;
+    case '!=':
+    case 'neq':
+      return value !== threshold;
+    default:
+      return false;
+  }
+}
+
+function labelsMatch(actual: Record<string, string>, expected?: Record<string, unknown>): boolean {
+  if (!expected) return true;
+  return Object.entries(expected).every(([k, v]) => actual[k] === String(v));
+}
+
+function decryptConfig(enc: string): Record<string, unknown> {
+  if (!enc) return {};
+  try {
+    return JSON.parse(decryptSecret(enc));
+  } catch {
+    return {};
+  }
+}
+
+function snake(camel: string): string {
+  return camel.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+}
+
+function mapRule(row: Record<string, unknown>): AlertRule {
+  return {
+    id: Number(row.id),
+    name: String(row.name),
+    description: String(row.description ?? ''),
+    severity: (row.severity as AlertSeverity) ?? 'warning',
+    condition: safeJson(String(row.condition ?? '')),
+    enabled: Boolean(row.enabled),
+    cooldownSeconds: Number(row.cooldown_seconds ?? 300),
+    throttleSeconds: Number(row.throttle_seconds ?? 60),
+    createdAt: String(row.created_at ?? ''),
+    updatedAt: String(row.updated_at ?? ''),
+  };
+}
+
+function mapAlert(row: Record<string, unknown>): AlertRecord {
+  return {
+    id: Number(row.id),
+    ruleId: row.rule_id === null ? null : Number(row.rule_id),
+    sourceType: String(row.source_type ?? ''),
+    sourceId: row.source_id === null ? null : Number(row.source_id),
+    message: String(row.message ?? ''),
+    severity: (row.severity as AlertSeverity) ?? 'warning',
+    status: (row.status as AlertStatus) ?? 'open',
+    firstOccurredAt: String(row.first_occurred_at ?? ''),
+    lastOccurredAt: String(row.last_occurred_at ?? ''),
+    resolvedAt: row.resolved_at ? String(row.resolved_at) : null,
+    occurrenceCount: Number(row.occurrence_count ?? 1),
+    data: safeJson(String(row.data ?? '')),
+  };
+}
+
+function safeJson(raw: string): Record<string, unknown> {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}

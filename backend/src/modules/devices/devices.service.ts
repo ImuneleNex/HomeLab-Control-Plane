@@ -1,0 +1,366 @@
+import type { Db } from '../../db/index.js';
+import { nowIso } from '../../db/index.js';
+import type { EventsService } from '../events/events.service.js';
+import { lookupVendor, normalizeMac } from '../../discovery/oui.js';
+import { inferDeviceType, inferOs } from '../../discovery/inference.js';
+import type { DiscoveredDevice, DeviceStatus, DeviceType } from '../../discovery/types.js';
+import { PingProbe } from '../../discovery/ping.js';
+import { SystemExecutor } from '../../discovery/executor.js';
+import { reverseLookup } from '../../discovery/dns.js';
+import { logger } from '../../logger.js';
+
+export interface DeviceRecord {
+  id: number;
+  name: string;
+  ip: string;
+  mac: string;
+  hostname: string;
+  vendor: string;
+  deviceType: DeviceType;
+  os: string;
+  status: DeviceStatus;
+  source: 'discovered' | 'manual';
+  notes: string;
+  isManaged: boolean;
+  isMonitored: boolean;
+  metadata: Record<string, unknown>;
+  firstSeenAt: string | null;
+  lastSeenAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateDeviceInput {
+  name?: string;
+  ip: string;
+  mac?: string;
+  hostname?: string;
+  deviceType?: DeviceType;
+  os?: string;
+  notes?: string;
+  isManaged?: boolean;
+  isMonitored?: boolean;
+}
+
+export interface DeviceUpdateInput {
+  name?: string;
+  ip?: string;
+  mac?: string;
+  hostname?: string;
+  deviceType?: DeviceType;
+  os?: string;
+  vendor?: string;
+  notes?: string;
+  isManaged?: boolean;
+  isMonitored?: boolean;
+}
+
+const OFFLINE_AFTER_MS = 5 * 60 * 1000;
+
+export class DevicesService {
+  constructor(
+    private db: Db,
+    private events: EventsService,
+  ) {}
+
+  /** Merge discovered devices into the inventory (upsert by IP). */
+  async upsertDiscovered(devices: DiscoveredDevice[], byUserId?: number): Promise<number> {
+    let created = 0;
+    for (const d of devices) {
+      const existing = await this.db.queryOne<{ id: number }>(
+        'SELECT id FROM devices WHERE ip = ?',
+        [d.ip],
+      );
+      const now = nowIso();
+      if (existing) {
+        await this.db.execute(
+          `UPDATE devices SET
+             mac = CASE WHEN ? = '' THEN mac ELSE ? END,
+             hostname = CASE WHEN ? = '' THEN hostname ELSE ? END,
+             vendor = CASE WHEN ? = '' THEN vendor ELSE ? END,
+             device_type = ?, os = ?, status = ?, last_seen_at = ?,
+             metadata = ?, updated_at = ?
+           WHERE id = ?`,
+          [
+            d.mac, d.mac,
+            d.hostname, d.hostname,
+            d.vendor, d.vendor,
+            d.deviceType,
+            d.os,
+            d.status,
+            now,
+            JSON.stringify(d.metadata),
+            now,
+            existing.id,
+          ],
+        );
+      } else {
+        created++;
+        await this.db.execute(
+          `INSERT INTO devices
+             (name, ip, mac, hostname, vendor, device_type, os, status, source,
+              is_managed, is_monitored, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'discovered', 0, 0, ?, ?, ?, ?, ?, ?)`,
+          [
+            d.hostname || d.ip,
+            d.ip,
+            d.mac,
+            d.hostname,
+            d.vendor,
+            d.deviceType,
+            d.os,
+            d.status,
+            JSON.stringify(d.metadata),
+            now,
+            now,
+            now,
+            now,
+            byUserId ?? null,
+          ],
+        );
+        await this.events.emit({
+          type: 'device.discovered',
+          severity: 'info',
+          sourceType: 'device',
+          sourceId: d.ip,
+          message: `Обнаружено новое устройство ${d.ip}${d.hostname ? ` (${d.hostname})` : ''}`,
+          data: { ip: d.ip, mac: d.mac, vendor: d.vendor },
+        });
+      }
+    }
+    return created;
+  }
+
+  /** Manually add a device. */
+  async create(input: CreateDeviceInput, byUserId?: number): Promise<DeviceRecord> {
+    const ip = input.ip.trim();
+    const mac = input.mac ? normalizeMac(input.mac) ?? input.mac.toLowerCase() : '';
+    const vendor = input.mac ? lookupVendor(mac) : '';
+    const hostname = input.hostname ?? '';
+    const deviceType = input.deviceType ?? inferDeviceType(vendor, hostname);
+    const os = input.os ?? inferOs(vendor, hostname);
+    const now = nowIso();
+    const rows = await this.db.query<{ id: number }>(
+      `INSERT INTO devices
+         (name, ip, mac, hostname, vendor, device_type, os, status, source,
+          is_managed, is_monitored, notes, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'unknown', 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+      [
+        input.name ?? hostname ?? ip,
+        ip,
+        mac,
+        hostname,
+        vendor,
+        deviceType,
+        os,
+        input.isManaged ? 1 : 0,
+        input.isMonitored ? 1 : 0,
+        input.notes ?? '',
+        JSON.stringify({}),
+        null,
+        null,
+        now,
+        now,
+        byUserId ?? null,
+      ],
+    );
+    const id = Number(rows[0]?.id);
+    const record = await this.get(id);
+    await this.events.emit({
+      type: 'device.added',
+      severity: 'info',
+      sourceType: 'device',
+      sourceId: id,
+      message: `Добавлено устройство ${record?.name ?? ip}`,
+      data: { ip },
+    });
+    return record!;
+  }
+
+  async list(filters: {
+    status?: DeviceStatus;
+    deviceType?: DeviceType;
+    search?: string;
+    source?: 'discovered' | 'manual';
+    limit?: number;
+    offset?: number;
+  } = {}): Promise<DeviceRecord[]> {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (filters.status) {
+      where.push('status = ?');
+      params.push(filters.status);
+    }
+    if (filters.deviceType) {
+      where.push('device_type = ?');
+      params.push(filters.deviceType);
+    }
+    if (filters.source) {
+      where.push('source = ?');
+      params.push(filters.source);
+    }
+    if (filters.search) {
+      where.push('(name LIKE ? OR ip LIKE ? OR hostname LIKE ? OR mac LIKE ? OR vendor LIKE ?)');
+      const like = `%${filters.search}%`;
+      params.push(like, like, like, like, like);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const limit = Math.min(filters.limit ?? 200, 500);
+    const offset = filters.offset ?? 0;
+    const rows = await this.db.query<Record<string, unknown>>(
+      `SELECT id, name, ip, mac, hostname, vendor, device_type, os, status, source,
+              is_managed, is_monitored, notes, metadata, first_seen_at, last_seen_at, created_at, updated_at
+       FROM devices ${whereSql} ORDER BY status DESC, ip ASC LIMIT ? OFFSET ?`,
+      [...params, limit, offset],
+    );
+    return rows.map(mapDevice);
+  }
+
+  async get(id: number): Promise<DeviceRecord | undefined> {
+    const row = await this.db.queryOne<Record<string, unknown>>(
+      `SELECT id, name, ip, mac, hostname, vendor, device_type, os, status, source,
+              is_managed, is_monitored, notes, metadata, first_seen_at, last_seen_at, created_at, updated_at
+       FROM devices WHERE id = ?`,
+      [id],
+    );
+    return row ? mapDevice(row) : undefined;
+  }
+
+  async getByIp(ip: string): Promise<DeviceRecord | undefined> {
+    const row = await this.db.queryOne<Record<string, unknown>>(
+      'SELECT id, name, ip, mac, hostname, vendor, device_type, os, status, source, is_managed, is_monitored, notes, metadata, first_seen_at, last_seen_at, created_at, updated_at FROM devices WHERE ip = ?',
+      [ip],
+    );
+    return row ? mapDevice(row) : undefined;
+  }
+
+  async update(id: number, input: DeviceUpdateInput, byUserId?: number): Promise<DeviceRecord | undefined> {
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    if (input.name !== undefined) { sets.push('name = ?'); params.push(input.name); }
+    if (input.ip !== undefined) { sets.push('ip = ?'); params.push(input.ip.trim()); }
+    if (input.mac !== undefined) {
+      const mac = normalizeMac(input.mac) ?? input.mac.toLowerCase();
+      sets.push('mac = ?'); params.push(mac);
+      sets.push('vendor = ?'); params.push(lookupVendor(mac));
+    }
+    if (input.hostname !== undefined) { sets.push('hostname = ?'); params.push(input.hostname); }
+    if (input.deviceType !== undefined) { sets.push('device_type = ?'); params.push(input.deviceType); }
+    if (input.os !== undefined) { sets.push('os = ?'); params.push(input.os); }
+    if (input.vendor !== undefined) { sets.push('vendor = ?'); params.push(input.vendor); }
+    if (input.notes !== undefined) { sets.push('notes = ?'); params.push(input.notes); }
+    if (input.isManaged !== undefined) { sets.push('is_managed = ?'); params.push(input.isManaged ? 1 : 0); }
+    if (input.isMonitored !== undefined) { sets.push('is_monitored = ?'); params.push(input.isMonitored ? 1 : 0); }
+    if (sets.length === 0) return this.get(id);
+    sets.push('updated_at = ?');
+    params.push(nowIso());
+    params.push(id);
+    await this.db.execute(`UPDATE devices SET ${sets.join(', ')} WHERE id = ?`, params);
+    const updated = await this.get(id);
+    await this.events.emit({
+      type: 'device.updated',
+      severity: 'info',
+      sourceType: 'device',
+      sourceId: id,
+      message: `Устройство ${updated?.name ?? id} обновлено`,
+      data: { ip: updated?.ip },
+    });
+    return updated;
+  }
+
+  async remove(id: number): Promise<boolean> {
+    const result = await this.db.execute('DELETE FROM devices WHERE id = ?', [id]);
+    return result.changes > 0;
+  }
+
+  /** Re-probe a single device (ping + DNS). */
+  async refreshDevice(id: number): Promise<DeviceRecord | undefined> {
+    const device = await this.get(id);
+    if (!device) return undefined;
+    const probe = new PingProbe(new SystemExecutor());
+    const result = await probe.probe(device.ip, 1000);
+    const now = nowIso();
+    const status: DeviceStatus = result.reachable ? 'online' : device.status;
+    const hostname = result.reachable ? (await reverseLookup(device.ip) || device.hostname) : device.hostname;
+    await this.db.execute(
+      'UPDATE devices SET status = ?, hostname = ?, last_seen_at = ?, updated_at = ? WHERE id = ?',
+      [status, hostname, result.reachable ? now : device.lastSeenAt, now, id],
+    );
+    await this.recordStatus(device, status);
+    return this.get(id);
+  }
+
+  /** Record a status sample for the history chart. */
+  async recordStatus(device: DeviceRecord | { id: number; ip: string }, status: DeviceStatus, latencyMs: number | null = null): Promise<void> {
+    await this.db.execute(
+      'INSERT INTO device_history (device_id, status, latency_ms, collected_at) VALUES (?, ?, ?, ?)',
+      [device.id, status, latencyMs, nowIso()],
+    );
+  }
+
+  /**
+   * Watchdog: probes known device IPs periodically and emits
+   * device.online / device.offline transition events.
+   */
+  async runWatchdog(): Promise<void> {
+    const devices = await this.list({ limit: 500 });
+    const ips = devices.filter((d) => d.ip).map((d) => d.ip);
+    const probe = new PingProbe(new SystemExecutor());
+    const results = await probe.sweep(ips, { timeoutMs: 1000, concurrency: 30 });
+    const now = Date.now();
+    for (const device of devices) {
+      const r = results.get(device.ip);
+      const wasOnline = device.status === 'online';
+      const isOnline = Boolean(r?.reachable);
+      const next: DeviceStatus = isOnline ? 'online' : now - (Date.parse(device.lastSeenAt ?? '0') || 0) > OFFLINE_AFTER_MS ? 'offline' : device.status;
+      if (device.status !== next) {
+        await this.db.execute(
+          'UPDATE devices SET status = ?, last_seen_at = ?, updated_at = ? WHERE id = ?',
+          [next, isOnline ? nowIso() : device.lastSeenAt, nowIso(), device.id],
+        );
+        await this.events.emit({
+          type: isOnline ? 'device.online' : 'device.offline',
+          severity: isOnline ? 'info' : 'warning',
+          sourceType: 'device',
+          sourceId: device.id,
+          message: `${device.name || device.ip} ${isOnline ? 'в сети' : 'не отвечает'}`,
+          data: { ip: device.ip, latencyMs: r?.latencyMs ?? null },
+        });
+        await this.recordStatus({ id: device.id, ip: device.ip }, next, r?.latencyMs ?? null);
+        logger.info({ device: device.name, next }, 'device status change');
+      }
+    }
+  }
+}
+
+function mapDevice(row: Record<string, unknown>): DeviceRecord {
+  return {
+    id: Number(row.id),
+    name: String(row.name ?? ''),
+    ip: String(row.ip ?? ''),
+    mac: String(row.mac ?? ''),
+    hostname: String(row.hostname ?? ''),
+    vendor: String(row.vendor ?? ''),
+    deviceType: (row.device_type as DeviceType) ?? 'unknown',
+    os: String(row.os ?? ''),
+    status: (row.status as DeviceStatus) ?? 'unknown',
+    source: (row.source as 'discovered' | 'manual') ?? 'discovered',
+    notes: String(row.notes ?? ''),
+    isManaged: Boolean(row.is_managed),
+    isMonitored: Boolean(row.is_monitored),
+    metadata: safeJson(String(row.metadata ?? '')),
+    firstSeenAt: row.first_seen_at ? String(row.first_seen_at) : null,
+    lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
+    createdAt: String(row.created_at ?? ''),
+    updatedAt: String(row.updated_at ?? ''),
+  };
+}
+
+function safeJson(raw: string): Record<string, unknown> {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+

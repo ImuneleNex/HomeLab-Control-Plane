@@ -1,0 +1,174 @@
+# Архитектура HomeLab Control Plane
+
+## Обзор
+
+Система состоит из трёх независимо разворачиваемых частей:
+
+1. **Backend** — Node.js (≥ 22.5) + Fastify 5 + TypeScript. Вся бизнес-логика,
+   REST API, WebSocket-хаб событий, фоновые задачи (дискавери, сбор метрик,
+   оценка правил оповещений, автоматизация).
+2. **Frontend** — React 18 + Vite + TypeScript, React Flow (топология), без
+   UI-фреймворка (собственная тёмная тема). Раздаётся nginx, который также
+   проксирует `/api` и WebSocket на backend.
+3. **Agent** — лёгкий агент метрик (ноль runtime-зависимостей), запускается на
+   каждом управляемом хосте и присылает метрики по HTTP.
+
+## Топология развёртывания
+
+```
+┌────────────────────────────────────────────────────────────┐
+│ docker compose                                              │
+│                                                            │
+│  frontend (nginx:alpine)  :3000 ──► SPA                     │
+│     │  /api (http)                                         │
+│     │  /api/ws (websocket upgrade)                          │
+│     ▼                                                       │
+│  backend (node:22-alpine) :8080                             │
+│     │                                                       │
+│     ├──► postgres:16-alpine :5432  (pgdata volume)          │
+│     ├──► /var/run/docker.sock (ro) — локальный Docker       │
+│     │                                                       │
+│     │◄── агент (вне compose)                                │
+│     │     AGENT_SERVER_URL=https://... AGENT_TOKEN=...      │
+│     └──► node_exporter (вне compose, опционально)            │
+└────────────────────────────────────────────────────────────┘
+```
+
+В разработке backend запускается локально (`:8080`), frontend — через
+`vite dev` (`:5173`) с проксированием `/api` на backend, агент — локально.
+
+## Компоненты backend
+
+### Модули (`backend/src/modules/`)
+
+| Модуль | Ответственность |
+|---|---|
+| `auth` | логин/регистрация, JWT access + refresh-токены, `ensureAdminUser` при старте |
+| `users` | CRUD пользователей, защита последнего активного админа |
+| `devices` | каталог устройств, CRUD, история статусов, статистика |
+| `discovery` | ping/ARP/OUI сканирование подсетей, watchdog запущенных сканирований |
+| `topology` | узлы и связи карты сети, сохранение позиций |
+| `docker` | подключение Docker-хостов (TCP/TLS/socket), контейнеры, логи, действия |
+| `monitoring` | managed-хосты (agent/node_exporter), приём и хранение метрик, овервью |
+| `storage` | файловые системы и SMART-диски по хостам, сводка |
+| `alerts` | правила оповещений, каналы (Telegram/webhook), жизненный цикл алертов |
+| `automation` | сценарии ЕСЛИ/ТО, лимиты выполнения, защита от циклов |
+| `events` | журнал доменных событий + WebSocket-хаб |
+| `audit` | журнал аудита действий пользователей |
+| `system` | статус/инфо/возможности (для страницы «Система») |
+| `agent` | ingest-эндпоинты агента (`/api/agent/metrics`, `/events`, `/config`) |
+
+### Сквозные слои
+
+- **`security/`** — `password.ts` (scrypt+соль), `jwt.ts` (access/refresh),
+  `rbac.ts` (роли и права), `encryption.ts` (AES-256-GCM секретов),
+  `ssrf.ts` (блокировка private/local адресов для исходящих запросов).
+- **`plugins/auth.ts`** — разбор Bearer-токена в `request.user` + декораторы
+  `requireAuth` / `requirePerm` (401 vs 403).
+- **`db/`** — единый интерфейс `Db` (query/execute/transaction), драйверы
+  `postgres` (`pg`) и `sqlite` (`node:sqlite`), версионированные миграции
+  (`schema_migrations`), CLI для migrate/rollback.
+- **`bus/eventBus.ts`** — шина событий: in-process pub/sub; при наличии
+  `REDIS_URL` — Redis pub/sub (для нескольких инстансов backend).
+- **`container.ts`** — сборка контейнера зависимостей (services + bus + config).
+
+### Фоновые задачи
+
+Все планировщики запускаются внутри backend и управляются через `ctx`:
+
+| Задача | Интервал | Что делает |
+|---|---|---|
+| Discovery | по запросу + watchdog | ping-сканирование `DISCOVERY_SUBNETS` |
+| Сбор метрик node_exporter | `METRICS_POLL_INTERVAL_MS` | HTTP-скрейп + парсинг Prometheus-текста |
+| Оценка правил оповещений | `ALERT_EVALUATION_INTERVAL_MS` | проверка условий по последним метрикам |
+| Автоматизация | тот же цикл | проверка триггеров, запуск действий |
+| Очистка метрик | раз в час | удаление старше `METRICS_RETENTION_DAYS` |
+
+## Схема БД (основные таблицы)
+
+```
+users ──< refresh_tokens
+users ──< audit_logs
+devices ──< device_history
+devices ──< topology_nodes (device_id)
+topology_nodes ──< topology_edges (source/target)
+docker_hosts
+managed_hosts ──< metrics
+managed_hosts ──< storage_disks
+managed_hosts ──< storage_filesystems
+alert_rules ──< alerts ──< notifications ──> notification_channels
+automations ──< automation_runs
+events
+discovery_runs
+settings
+```
+
+Полный DDL — в `backend/src/db/migrations/{sqlite,postgres}/001_init.sql`.
+Обе диалекта поддерживаются одним набором миграций.
+
+## Поток данных метрик
+
+```
+Агент (каждый интервал)                node_exporter
+   │ collectMetrics()                       │ :9100/metrics
+   ▼                                        ▼
+POST /api/agent/metrics            Scheduler (scrape)
+   │  (Bearer: agent token)        parsePrometheusText()
+   ▼                                        ▼
+agent.routes → metrics.ingest()    mapNodeExporterSamples()
+   │                                        │
+   ▼                                        ▼
+metrics (INSERT ...)  ←─────── metrics.ingest(hostId, samples)
+   │
+   ▼
+GET /api/monitoring/hosts/:id/metrics  →  фронтенд (графики)
+GET /api/monitoring/overview           →  дашборд (CPU/RAM/диски)
+```
+
+### Канонические имена метрик
+
+Единые имена для агента и node_exporter:
+
+- `cpu.usage_percent`
+- `mem.total_bytes`, `mem.available_bytes`, `mem.used_bytes`, `mem.usage_percent`
+- `disk.total_bytes`, `disk.used_bytes`, `disk.free_bytes`, `disk.usage_percent` (label `mount`)
+- `net.rx_bytes_per_sec`, `net.tx_bytes_per_sec`
+- `load.avg_1m`
+- `uptime.seconds`
+- `temp.celsius` (label `sensor`)
+
+## События и WebSocket
+
+Каждый значимый факт (устройство найдено, хост добавлен, алерт создан,
+агент потерял связь) публикуется в шину как `DomainEvent` и сохраняется в
+`events`. Frontend подписывается через `/api/ws?token=<access>` и показывает
+события на дашборде в реальном времени. При недоступности WebSocket страницы
+просто опрашивают REST.
+
+## Безопасность (кратко)
+
+Подробно — [SECURITY.md](SECURITY.md).
+
+- scrypt для паролей (соль на пользователя, 64-байтовый ключ).
+- Access JWT ~15 мин + refresh с ротацией и ревокацией (таблица
+  `refresh_tokens`, замена токена инвалидирует предыдущий).
+- RBAC: `admin` (всё), `operator` (управление), `viewer` (чтение). Права
+  проверяются декоратором `requirePerm` на каждом маршруте.
+- Секреты каналов/Docker-TLS шифруются AES-256-GCM ключом `ENCRYPTION_KEY`.
+- SSRF: исходящие запросы (node_exporter, webhook, SNMP) не ходят в
+  private/local диапазоны без явного разрешения.
+- Аудит: каждый mutating-запрос пишет `audit_logs` (кто, что, ресурс, IP, UA).
+- Rate-limit: логин/регистрация — 5/мин на IP.
+
+## Масштабируемость и отказоустойчивость
+
+- PostgreSQL — основная БД; SQLite — для разработки и тестов (`DB_DRIVER`).
+- Несколько инстансов backend возможны при Redis pub/sub и общем PostgreSQL;
+  планировщики защищены от дублей через advisory lock (PostgreSQL).
+- nginx отдаёт статику и балансирует WebSocket.
+
+## Решение о миграциях
+
+Миграции применяются автоматически при старте backend. Откат реализован как
+снятие маркера из `schema_migrations` (down-скрипты не поддерживаются) —
+см. `migrations.ts`.

@@ -1,0 +1,128 @@
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { hashPassword } from '../../security/password.js';
+import { auditRequest, authUser } from '../../plugins/auth.js';
+import { isRole } from '../../security/rbac.js';
+
+const createUserSchema = z.object({
+  username: z.string().min(3).max(64).regex(/^[a-zA-Z0-9_.-]+$/),
+  email: z.string().email().max(254).optional().or(z.literal('')),
+  password: z.string().min(8).max(256),
+  role: z.enum(['admin', 'operator', 'viewer']).default('viewer'),
+  isActive: z.boolean().default(true),
+});
+
+const updateUserSchema = z.object({
+  email: z.string().email().max(254).optional().or(z.literal('')),
+  password: z.string().min(8).max(256).optional(),
+  role: z.enum(['admin', 'operator', 'viewer']).optional(),
+  isActive: z.boolean().optional(),
+});
+
+export async function userRoutes(app: FastifyInstance): Promise<void> {
+  const pre = { preHandler: app.requirePerm('users:manage') };
+
+  app.get('/api/users', pre, async (request, reply) => {
+    const rows = await app.db.query<{
+      id: number;
+      username: string;
+      email: string;
+      role: string;
+      is_active: number;
+      last_login_at: string | null;
+      created_at: string;
+    }>('SELECT id, username, email, role, is_active, last_login_at, created_at FROM users ORDER BY id');
+    return reply.send({
+      users: rows.map((r) => ({
+        id: Number(r.id),
+        username: r.username,
+        email: r.email,
+        role: r.role,
+        isActive: Boolean(r.is_active),
+        lastLoginAt: r.last_login_at,
+        createdAt: r.created_at,
+      })),
+    });
+  });
+
+  app.post('/api/users', pre, async (request, reply) => {
+    const body = createUserSchema.parse(request.body);
+    const existing = await app.db.queryOne<{ id: number }>(
+      'SELECT id FROM users WHERE username = ?',
+      [body.username],
+    );
+    if (existing) {
+      return reply.code(409).send({ error: 'username already taken' });
+    }
+    const now = new Date().toISOString();
+    const rows = await app.db.query<{ id: number }>(
+      `INSERT INTO users (username, email, password_hash, role, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+      [body.username, body.email ?? '', hashPassword(body.password), body.role, body.isActive ? 1 : 0, now, now],
+    );
+    const id = Number(rows[0]?.id);
+    await auditRequest(app, request, 'users.create', 'user', id, {
+      username: body.username,
+      role: body.role,
+    });
+    return reply.code(201).send({ id });
+  });
+
+  app.put('/api/users/:id', pre, async (request, reply) => {
+    const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
+    const body = updateUserSchema.parse(request.body);
+    const current = await app.db.queryOne<{ id: number; role: string }>(
+      'SELECT id, role FROM users WHERE id = ?',
+      [params.id],
+    );
+    if (!current) return reply.code(404).send({ error: 'user not found' });
+
+    // Prevent the last admin from being demoted/deactivated (lockout protection)
+    if (params.id !== authUser(request).id && current.role === 'admin') {
+      const admins = await app.db.query<{ id: number }>(
+        "SELECT id FROM users WHERE role = 'admin' AND is_active = 1",
+      );
+      if (admins.length <= 1 && (body.role !== 'admin' || body.isActive === false)) {
+        return reply.code(409).send({ error: 'cannot demote the last active admin' });
+      }
+    }
+
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    if (body.email !== undefined) {
+      sets.push('email = ?');
+      values.push(body.email);
+    }
+    if (body.role !== undefined) {
+      sets.push('role = ?');
+      values.push(body.role);
+    }
+    if (body.isActive !== undefined) {
+      sets.push('is_active = ?');
+      values.push(body.isActive ? 1 : 0);
+    }
+    if (body.password) {
+      sets.push('password_hash = ?');
+      values.push(hashPassword(body.password));
+    }
+    if (sets.length === 0) return reply.send({ ok: true });
+    sets.push('updated_at = ?');
+    values.push(new Date().toISOString());
+    values.push(params.id);
+    await app.db.execute(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, values);
+    await auditRequest(app, request, 'users.update', 'user', params.id, body);
+    return reply.send({ ok: true });
+  });
+
+  app.delete('/api/users/:id', pre, async (request, reply) => {
+    const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
+    const me = authUser(request);
+    if (params.id === me.id) {
+      return reply.code(409).send({ error: 'cannot delete your own account' });
+    }
+    const rows = await app.db.execute('DELETE FROM users WHERE id = ?', [params.id]);
+    if (rows.changes === 0) return reply.code(404).send({ error: 'user not found' });
+    await auditRequest(app, request, 'users.delete', 'user', params.id);
+    return reply.send({ ok: true });
+  });
+}

@@ -1,0 +1,555 @@
+import type { Db } from '../../db/index.js';
+import { nowIso } from '../../db/index.js';
+import type { EventBus, DomainEvent } from '../../bus/eventBus.js';
+import type { EventsService } from '../events/events.service.js';
+import { MetricsService } from '../monitoring/metrics.service.js';
+import { DevicesService } from '../devices/devices.service.js';
+import { StorageService } from '../storage/storage.service.js';
+import { AlertsService } from '../alerts/alerts.service.js';
+import { assertSafeUrl } from '../../security/ssrf.js';
+import { logger } from '../../logger.js';
+
+export interface AutomationRecord {
+  id: number;
+  name: string;
+  description: string;
+  trigger: Record<string, unknown>;
+  condition: Record<string, unknown>;
+  actions: Array<Record<string, unknown>>;
+  enabled: boolean;
+  maxExecutionsPerHour: number;
+  cooldownSeconds: number;
+  runCount: number;
+  lastRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AutomationRunRecord {
+  id: number;
+  automationId: number;
+  triggeredAt: string;
+  conditionMet: boolean;
+  status: 'completed' | 'failed' | 'skipped';
+  result: Array<{ action: string; ok: boolean; detail?: string }>;
+  error: string;
+}
+
+export interface AutomationInput {
+  name: string;
+  description?: string;
+  trigger: Record<string, unknown>;
+  condition?: Record<string, unknown>;
+  actions: Array<Record<string, unknown>>;
+  enabled?: boolean;
+  maxExecutionsPerHour?: number;
+  cooldownSeconds?: number;
+}
+
+const ALLOWED_ACTION_TYPES = ['notify', 'create_alert', 'docker_restart', 'docker_start', 'docker_stop', 'webhook'];
+
+/**
+ * Automation engine.
+ *
+ * Safety rails (required by the spec):
+ *  - max executions per hour per automation
+ *  - cooldown between runs
+ *  - every run is persisted to automation_runs
+ *  - actions never call back into the engine (no nested triggering)
+ *  - docker actions are rate-limited and audited
+ */
+export class AutomationService {
+  private unsubscribe: (() => void) | null = null;
+  private interval: NodeJS.Timeout | null = null;
+  private sustained = new Map<string, number>();
+
+  constructor(
+    private db: Db,
+    private bus: EventBus,
+    private events: EventsService,
+    private metrics: MetricsService,
+    private devices: DevicesService,
+    private storage: StorageService,
+    private alerts: AlertsService,
+  ) {}
+
+  // ---------- CRUD ----------
+
+  async list(): Promise<AutomationRecord[]> {
+    const rows = await this.db.query<Record<string, unknown>>(
+      `SELECT id, name, description, trigger, condition, actions, enabled,
+              max_executions_per_hour, cooldown_seconds, run_count, last_run_at, created_at, updated_at
+       FROM automations ORDER BY id`,
+    );
+    return rows.map(mapAutomation);
+  }
+
+  async get(id: number): Promise<AutomationRecord | undefined> {
+    const row = await this.db.queryOne<Record<string, unknown>>(
+      `SELECT id, name, description, trigger, condition, actions, enabled,
+              max_executions_per_hour, cooldown_seconds, run_count, last_run_at, created_at, updated_at
+       FROM automations WHERE id = ?`,
+      [id],
+    );
+    return row ? mapAutomation(row) : undefined;
+  }
+
+  async create(input: AutomationInput, byUserId?: number): Promise<AutomationRecord> {
+    validateAutomation(input);
+    const now = nowIso();
+    const rows = await this.db.query<{ id: number }>(
+      `INSERT INTO automations
+         (name, description, trigger, condition, actions, enabled, max_executions_per_hour,
+          cooldown_seconds, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+      [
+        input.name,
+        input.description ?? '',
+        JSON.stringify(input.trigger),
+        JSON.stringify(input.condition ?? {}),
+        JSON.stringify(input.actions),
+        input.enabled === false ? 0 : 1,
+        input.maxExecutionsPerHour ?? 10,
+        input.cooldownSeconds ?? 60,
+        byUserId ?? null,
+        now,
+        now,
+      ],
+    );
+    const id = Number(rows[0]?.id);
+    await this.events.emit({
+      type: 'automation.created',
+      severity: 'info',
+      sourceType: 'automation',
+      sourceId: id,
+      message: `Создан сценарий автоматизации «${input.name}»`,
+    });
+    this.refreshSubscriptions();
+    return (await this.get(id))!;
+  }
+
+  async update(id: number, patch: Partial<AutomationInput>): Promise<AutomationRecord | undefined> {
+    if (patch.actions) validateActions(patch.actions);
+    if (patch.trigger) validateTrigger(patch.trigger);
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    for (const [key, value] of Object.entries({
+      name: patch.name,
+      description: patch.description,
+      trigger: patch.trigger ? JSON.stringify(patch.trigger) : undefined,
+      condition: patch.condition ? JSON.stringify(patch.condition) : undefined,
+      actions: patch.actions ? JSON.stringify(patch.actions) : undefined,
+      enabled: patch.enabled === undefined ? undefined : patch.enabled ? 1 : 0,
+      maxExecutionsPerHour: patch.maxExecutionsPerHour,
+      cooldownSeconds: patch.cooldownSeconds,
+    })) {
+      if (value !== undefined) {
+        sets.push(`${snake(key)} = ?`);
+        params.push(value);
+      }
+    }
+    if (sets.length === 0) return this.get(id);
+    sets.push('updated_at = ?');
+    params.push(nowIso());
+    params.push(id);
+    await this.db.execute(`UPDATE automations SET ${sets.join(', ')} WHERE id = ?`, params);
+    this.refreshSubscriptions();
+    return this.get(id);
+  }
+
+  async delete(id: number): Promise<boolean> {
+    const result = await this.db.execute('DELETE FROM automations WHERE id = ?', [id]);
+    this.refreshSubscriptions();
+    return result.changes > 0;
+  }
+
+  async runs(automationId?: number, limit = 50): Promise<AutomationRunRecord[]> {
+    const rows = automationId
+      ? await this.db.query<Record<string, unknown>>(
+          'SELECT id, automation_id, triggered_at, condition_met, status, result, error FROM automation_runs WHERE automation_id = ? ORDER BY id DESC LIMIT ?',
+          [automationId, limit],
+        )
+      : await this.db.query<Record<string, unknown>>(
+          'SELECT id, automation_id, triggered_at, condition_met, status, result, error FROM automation_runs ORDER BY id DESC LIMIT ?',
+          [limit],
+        );
+    return rows.map((r) => ({
+      id: Number(r.id),
+      automationId: Number(r.automation_id),
+      triggeredAt: String(r.triggered_at),
+      conditionMet: Boolean(r.condition_met),
+      status: (r.status as AutomationRunRecord['status']) ?? 'completed',
+      result: safeJsonArray(String(r.result ?? '')),
+      error: String(r.error ?? ''),
+    }));
+  }
+
+  // ---------- Engine ----------
+
+  start(): void {
+    this.refreshSubscriptions();
+    const intervalMs = 15_000;
+    this.interval = setInterval(() => {
+      this.runIntervalAutomations().catch((err) => logger.error(err, 'interval automation failed'));
+    }, intervalMs);
+    logger.info('automation engine started');
+  }
+
+  stop(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+    if (this.interval) clearInterval(this.interval);
+    this.interval = null;
+  }
+
+  /** Rebuild the event subscription based on current automations. */
+  refreshSubscriptions(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = this.bus.subscribe((event) => {
+      void this.onEvent(event).catch((err) => logger.error(err, 'automation event handling failed'));
+    });
+  }
+
+  private async onEvent(event: DomainEvent): Promise<void> {
+    const automations = (await this.list()).filter((a) => a.enabled);
+    for (const automation of automations) {
+      const trigger = automation.trigger;
+      if (trigger.type !== 'event') continue;
+      if (trigger.eventType && trigger.eventType !== event.type) continue;
+      await this.evaluateAndRun(automation, { event });
+    }
+  }
+
+  private async runIntervalAutomations(): Promise<void> {
+    const automations = (await this.list()).filter((a) => a.enabled && a.trigger.type === 'interval');
+    for (const automation of automations) {
+      await this.evaluateAndRun(automation, {});
+    }
+  }
+
+  /** Evaluate condition and, if met, run actions with all safety rails. */
+  private async evaluateAndRun(automation: AutomationRecord, ctx: { event?: DomainEvent }): Promise<void> {
+    // Cooldown
+    if (automation.lastRunAt && Date.now() - Date.parse(automation.lastRunAt) < automation.cooldownSeconds * 1000) {
+      return;
+    }
+    // Hourly budget
+    const hourAgo = new Date(Date.now() - 3600_000).toISOString();
+    const count = await this.db.queryOne<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM automation_runs WHERE automation_id = ? AND triggered_at >= ?',
+      [automation.id, hourAgo],
+    );
+    if (Number(count?.n ?? 0) >= automation.maxExecutionsPerHour) {
+      await this.persistRun(automation, false, 'skipped', [], 'превышен лимит запусков за час');
+      return;
+    }
+
+    const conditionMet = await this.evaluateCondition(automation, ctx);
+    if (!conditionMet) return;
+
+    const result: AutomationRunRecord['result'] = [];
+    let status: AutomationRunRecord['status'] = 'completed';
+    let error = '';
+    for (const action of automation.actions) {
+      try {
+        const ok = await this.runAction(automation, action);
+        result.push({ action: String(action.type), ok, detail: ok ? undefined : 'action failed' });
+        if (!ok) status = 'failed';
+      } catch (err) {
+        result.push({ action: String(action.type), ok: false, detail: (err as Error).message });
+        status = 'failed';
+        error = (err as Error).message;
+        break;
+      }
+    }
+    await this.persistRun(automation, true, status, result, error);
+    await this.events.emit({
+      type: 'automation.ran',
+      severity: status === 'completed' ? 'info' : 'warning',
+      sourceType: 'automation',
+      sourceId: automation.id,
+      message: `Сценарий «${automation.name}» выполнен (${status})`,
+      data: { result },
+    });
+  }
+
+  /** Condition evaluator shared with alerts semantics. */
+  private async evaluateCondition(automation: AutomationRecord, ctx: { event?: DomainEvent }): Promise<boolean> {
+    const cond = automation.condition ?? {};
+    const type = String(cond.type ?? 'event');
+    switch (type) {
+      case 'event': {
+        if (!ctx.event) return true;
+        const eventType = String(cond.eventType ?? '');
+        return eventType ? ctx.event.type === eventType : true;
+      }
+      case 'metric': {
+        const hostId = Number(cond.hostId);
+        const latest = await this.metrics.latest(hostId, [String(cond.metric)]);
+        const sample = latest.find((m) => m.name === cond.metric);
+        if (!sample) return false;
+        return compare(sample.value, String(cond.op ?? '>'), Number(cond.threshold));
+      }
+      case 'device': {
+        const deviceId = Number(cond.deviceId);
+        const device = deviceId ? await this.devices.get(deviceId) : undefined;
+        if (deviceId && !device) return false;
+        const devices = device ? [device] : await this.devices.list({ limit: 500 });
+        const want = String(cond.state ?? 'offline');
+        const forSeconds = Number(cond.forSeconds ?? 0);
+        for (const d of devices) {
+          if (d.status !== want) {
+            this.sustained.delete(`auto:${automation.id}:device:${d.id}`);
+            continue;
+          }
+          const key = `auto:${automation.id}:device:${d.id}`;
+          const start = this.sustained.get(key);
+          if (start === undefined) {
+            this.sustained.set(key, Date.now());
+            return false;
+          }
+          if (forSeconds <= 0 || Date.now() - start >= forSeconds * 1000) {
+            this.sustained.delete(key);
+            return true;
+          }
+        }
+        return false;
+      }
+      case 'storage': {
+        const hostId = Number(cond.hostId);
+        const mount = String(cond.mount ?? '');
+        const metric = String(cond.metric ?? 'disk.usage_percent');
+        const fss = await this.storage.filesystems(hostId);
+        for (const fs of fss) {
+          if (mount && fs.mountPoint !== mount) continue;
+          const value =
+            metric === 'disk.usage_percent'
+              ? fs.totalBytes > 0 ? (fs.usedBytes / fs.totalBytes) * 100 : 0
+              : metric === 'free_bytes'
+                ? fs.freeBytes
+                : metric === 'used_bytes'
+                  ? fs.usedBytes
+                  : fs.totalBytes > 0 ? (fs.freeBytes / fs.totalBytes) * 100 : 0;
+          if (compare(value, String(cond.op ?? '>'), Number(cond.threshold))) return true;
+        }
+        return false;
+      }
+      case 'docker': {
+        const { DockerHostService } = await import('../docker/docker.service.js');
+        const dockerHosts = new DockerHostService(this.db, this.events);
+        try {
+          const docker = await dockerHosts.clientFor(Number(cond.hostId));
+          const containers = await docker.listContainers({ all: true });
+          const want = String(cond.state ?? 'exited');
+          const namePattern = cond.namePattern ? new RegExp(String(cond.namePattern)) : null;
+          return containers.some((c) => {
+            const name = String((c.Names as string[])?.[0] ?? '').replace(/^\//, '');
+            if (namePattern && !namePattern.test(name)) return false;
+            return String(c.State ?? '') === want;
+          });
+        } catch {
+          return false;
+        }
+      }
+      default:
+        return false;
+    }
+  }
+
+  private async runAction(automation: AutomationRecord, action: Record<string, unknown>): Promise<boolean> {
+    const type = String(action.type);
+    switch (type) {
+      case 'notify': {
+        const channelId = Number(action.channelId);
+        const message = String(action.message ?? `Сценарий «${automation.name}»`);
+        const channel = await this.alerts.getChannel(channelId);
+        if (!channel) throw new Error('channel not found');
+        await this.alerts.sendToChannel(channel, {
+          title: `Автоматизация: ${automation.name}`,
+          severity: 'info',
+          message,
+        });
+        return true;
+      }
+      case 'create_alert': {
+        const now = nowIso();
+        const severity = String(action.severity ?? 'warning');
+        const message = String(action.message ?? automation.name);
+        const rows = await this.db.query<{ id: number }>(
+          `INSERT INTO alerts (rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, data, created_at, updated_at)
+           VALUES (NULL, 'automation', ?, ?, ?, 'open', ?, ?, ?, ?, ?) RETURNING id`,
+          [automation.id, message, severity, now, now, JSON.stringify({ automationId: automation.id }), now, now],
+        );
+        await this.events.emit({
+          type: 'alert.created',
+          severity: severity as 'info' | 'warning' | 'critical',
+          sourceType: 'alert',
+          sourceId: Number(rows[0]?.id),
+          message,
+          data: { automationId: automation.id },
+        });
+        return true;
+      }
+      case 'docker_restart':
+      case 'docker_start':
+      case 'docker_stop': {
+        const { DockerHostService } = await import('../docker/docker.service.js');
+        const dockerHosts = new DockerHostService(this.db, this.events);
+        const docker = await dockerHosts.clientFor(Number(action.hostId));
+        const containers = await docker.listContainers({ all: true });
+        const name = String(action.containerName ?? '');
+        const container = containers.find((c) => String((c.Names as string[])?.[0] ?? '').replace(/^\//, '') === name);
+        if (!container) throw new Error(`container not found: ${name}`);
+        const cid = String(container.Id);
+        if (type === 'docker_restart') await docker.getContainer(cid).restart({ t: 10 });
+        if (type === 'docker_start') await docker.getContainer(cid).start();
+        if (type === 'docker_stop') await docker.getContainer(cid).stop({ t: 10 });
+        await this.events.emit({
+          type: 'automation.docker_action',
+          severity: 'info',
+          sourceType: 'automation',
+          sourceId: automation.id,
+          message: `${type}: ${name}`,
+          data: { container: name },
+        });
+        return true;
+      }
+      case 'webhook': {
+        const url = String(action.url ?? '');
+        const check = assertSafeUrl(url);
+        if (!check.ok) throw new Error(`unsafe webhook url: ${check.reason}`);
+        const payload = action.payload ?? { message: automation.name };
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error(`webhook HTTP ${res.status}`);
+        return true;
+      }
+      default:
+        throw new Error(`unsupported action: ${type}`);
+    }
+  }
+
+  private async persistRun(
+    automation: AutomationRecord,
+    conditionMet: boolean,
+    status: AutomationRunRecord['status'],
+    result: AutomationRunRecord['result'],
+    error: string,
+  ): Promise<void> {
+    const now = nowIso();
+    await this.db.execute(
+      `INSERT INTO automation_runs (automation_id, triggered_at, condition_met, status, result, error, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [automation.id, now, conditionMet ? 1 : 0, status, JSON.stringify(result), error, now],
+    );
+    await this.db.execute('UPDATE automations SET run_count = run_count + 1, last_run_at = ? WHERE id = ?', [
+      now,
+      automation.id,
+    ]);
+  }
+}
+
+// ---------- validation ----------
+
+function validateAutomation(input: AutomationInput): void {
+  if (!input.name?.trim()) throw Object.assign(new Error('automation name required'), { statusCode: 400 });
+  validateTrigger(input.trigger);
+  validateActions(input.actions);
+  const actions = input.actions;
+  if (actions.some((a) => ['docker_restart', 'docker_start', 'docker_stop'].includes(String(a.type)))) {
+    if (Number(input.maxExecutionsPerHour ?? 10) > 60) {
+      throw Object.assign(new Error('max_executions_per_hour must be ≤ 60 for docker actions'), { statusCode: 400 });
+    }
+  }
+}
+
+function validateTrigger(trigger: Record<string, unknown>): void {
+  const type = String(trigger.type ?? '');
+  if (!['event', 'interval'].includes(type)) {
+    throw Object.assign(new Error('trigger.type must be event|interval'), { statusCode: 400 });
+  }
+}
+
+function validateActions(actions: Array<Record<string, unknown>>): void {
+  if (!Array.isArray(actions) || actions.length === 0) {
+    throw Object.assign(new Error('at least one action required'), { statusCode: 400 });
+  }
+  for (const a of actions) {
+    if (!ALLOWED_ACTION_TYPES.includes(String(a.type))) {
+      throw Object.assign(new Error(`unsupported action type: ${a.type}`), { statusCode: 400 });
+    }
+  }
+}
+
+function compare(value: number, op: string, threshold: number): boolean {
+  switch (op) {
+    case '>':
+    case 'gt':
+      return value > threshold;
+    case '<':
+    case 'lt':
+      return value < threshold;
+    case '>=':
+    case 'gte':
+      return value >= threshold;
+    case '<=':
+    case 'lte':
+      return value <= threshold;
+    case '==':
+    case 'eq':
+      return value === threshold;
+    default:
+      return false;
+  }
+}
+
+function snake(camel: string): string {
+  return camel.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
+}
+
+function mapAutomation(row: Record<string, unknown>): AutomationRecord {
+  return {
+    id: Number(row.id),
+    name: String(row.name),
+    description: String(row.description ?? ''),
+    trigger: safeJsonObj(String(row.trigger ?? '')),
+    condition: safeJsonObj(String(row.condition ?? '')),
+    actions: safeJsonArr(String(row.actions ?? '')),
+    enabled: Boolean(row.enabled),
+    maxExecutionsPerHour: Number(row.max_executions_per_hour ?? 10),
+    cooldownSeconds: Number(row.cooldown_seconds ?? 60),
+    runCount: Number(row.run_count ?? 0),
+    lastRunAt: row.last_run_at ? String(row.last_run_at) : null,
+    createdAt: String(row.created_at ?? ''),
+    updatedAt: String(row.updated_at ?? ''),
+  };
+}
+
+function safeJsonObj(raw: string): Record<string, unknown> {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
+function safeJsonArr(raw: string): Array<Record<string, unknown>> {
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function safeJsonArray(raw: string): Array<{ action: string; ok: boolean; detail?: string }> {
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}

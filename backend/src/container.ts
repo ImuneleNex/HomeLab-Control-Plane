@@ -1,0 +1,78 @@
+import type { Db } from './db/index.js';
+import type { EventBus } from './bus/eventBus.js';
+import { EventsService } from './modules/events/events.service.js';
+import { DevicesService } from './modules/devices/devices.service.js';
+import { DeviceWatchdog } from './modules/devices/watchdog.js';
+import { MetricsService } from './modules/monitoring/metrics.service.js';
+import { ManagedHostService } from './modules/monitoring/hosts.service.js';
+import { MonitoringScheduler } from './modules/monitoring/scheduler.js';
+import { StorageService } from './modules/storage/storage.service.js';
+import { AlertsService } from './modules/alerts/alerts.service.js';
+import { AutomationService } from './modules/automation/automation.service.js';
+import type { Container } from './types.js';
+import { logger } from './logger.js';
+
+const ALERT_EVALUATION_INTERVAL_MS = 15_000;
+
+/**
+ * Central service container. All singletons are constructed here so route
+ * plugins and schedulers share one instance (timers, caches, subscriptions).
+ */
+export async function buildContainer(db: Db, bus: EventBus): Promise<Container> {
+  const events = new EventsService(db, bus);
+  const devices = new DevicesService(db, events);
+  const metrics = new MetricsService(db);
+  const managedHosts = new ManagedHostService(db, events);
+  const storage = new StorageService(db);
+  const alerts = new AlertsService(db, events, metrics, devices, storage);
+  const automation = new AutomationService(db, bus, events, metrics, devices, storage, alerts);
+  const watchdog = new DeviceWatchdog(db, events);
+  const scheduler = new MonitoringScheduler(db, events, managedHosts, metrics);
+
+  const timers: NodeJS.Timeout[] = [];
+
+  const container: Container = {
+    events,
+    devices,
+    metrics,
+    managedHosts,
+    storage,
+    alerts,
+    automation,
+    watchdog,
+    scheduler,
+    stop,
+  };
+
+  // Start background loops
+  watchdog.start();
+  scheduler.start();
+  automation.start();
+  timers.push(
+    setInterval(() => {
+      void alerts
+        .evaluateAll()
+        .then((created) => {
+          if (created.length > 0) {
+            void events.emit({
+              type: 'alerting.evaluated',
+              severity: 'info',
+              sourceType: 'system',
+              sourceId: 'alerting',
+              message: `Проверка правил: создано алертов — ${created.length}`,
+            });
+          }
+        })
+        .catch((err) => logger.error(err, 'alert evaluation failed'));
+    }, ALERT_EVALUATION_INTERVAL_MS),
+  );
+
+  async function stop(): Promise<void> {
+    for (const t of timers) clearInterval(t);
+    watchdog.stop();
+    scheduler.stop();
+    await automation.stop();
+  }
+
+  return container;
+}

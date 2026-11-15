@@ -1,0 +1,26 @@
+{
+  "name": "homelab-control-plane",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-hosted control plane for home servers: monitoring, network discovery, topology, Docker, alerting and automation.",
+  "workspaces": [
+    "backend",
+    "frontend",
+    "agent"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "setup": "npm install --workspaces --no-audit --no-fund",
+    "build": "npm run build --workspace backend && npm run build --workspace frontend && npm run build --workspace agent",
+    "typecheck": "npm run typecheck --workspace backend && npm run typecheck --workspace frontend && npm run typecheck --workspace agent",
+    "test": "npm run test --workspace backend",
+    "dev:backend": "npm run dev --workspace backend",
+    "dev:frontend": "npm run dev --workspace frontend",
+    "docker:up": "docker compose up -d --build",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f"
+  },
+  "license": "MIT"
+}

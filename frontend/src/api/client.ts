@@ -1,0 +1,255 @@
+import type {
+  Alert, AlertRule, AuditEntry, AuthResult, Automation, AutomationRun, Capabilities,
+  ContainerStats, Device, DeviceStats, DiscoveryCapabilities, DiscoveryRun, DiskRecord,
+  DockerContainer, DockerHost, DockerImage, DockerInfo, DockerNetwork, DockerVolume,
+  DomainEvent, FilesystemRecord, HostOverview, ManagedHost, MetricPoint, MetricSample,
+  NotificationChannel, StorageSummaryHost, SystemCapabilities, SystemInfo, SystemStatus,
+  TopologySnapshot, User, ErrorBody,
+} from './types';
+
+// ---------- token storage ----------
+const ACCESS_KEY = 'hcp.access';
+const REFRESH_KEY = 'hcp.refresh';
+
+export function getAccessToken(): string | null {
+  return localStorage.getItem(ACCESS_KEY);
+}
+export function getRefreshToken(): string | null {
+  return localStorage.getItem(REFRESH_KEY);
+}
+export function setTokens(access: string, refresh: string): void {
+  localStorage.setItem(ACCESS_KEY, access);
+  localStorage.setItem(REFRESH_KEY, refresh);
+}
+export function clearTokens(): void {
+  localStorage.removeItem(ACCESS_KEY);
+  localStorage.removeItem(REFRESH_KEY);
+}
+
+// ---------- low-level fetch ----------
+export class ApiError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+interface RequestOptions {
+  method?: string;
+  query?: Record<string, string | number | boolean | undefined>;
+  body?: unknown;
+  auth?: boolean;
+}
+
+let refreshing: Promise<string> | null = null;
+
+async function refreshAccessToken(): Promise<string> {
+  const refresh = getRefreshToken();
+  if (!refresh) throw new ApiError(401, 'UNAUTHORIZED', 'no refresh token');
+  const res = await fetch('/api/auth/refresh', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ refreshToken: refresh }),
+  });
+  if (!res.ok) {
+    clearTokens();
+    throw new ApiError(401, 'UNAUTHORIZED', 'refresh failed');
+  }
+  const body = (await res.json()) as AuthResult;
+  setTokens(body.accessToken, body.refreshToken);
+  return body.accessToken;
+}
+
+async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const headers: Record<string, string> = {};
+  let token = opts.auth === false ? null : getAccessToken();
+  if (token) headers['authorization'] = `Bearer ${token}`;
+
+  const url = new URL(path, window.location.origin);
+  if (opts.query) {
+    for (const [k, v] of Object.entries(opts.query)) {
+      if (v !== undefined) url.searchParams.set(k, String(v));
+    }
+  }
+
+  const doFetch = (): Promise<Response> =>
+    fetch(url, {
+      method: opts.method ?? 'GET',
+      headers: {
+        ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}),
+        ...headers,
+      },
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+
+  let res = await doFetch();
+
+  // One automatic refresh-and-retry on 401 (expired access token).
+  if (res.status === 401 && token && opts.auth !== false) {
+    refreshing ??= refreshAccessToken().finally(() => {
+      refreshing = null;
+    });
+    try {
+      const fresh = await refreshing;
+      headers['authorization'] = `Bearer ${fresh}`;
+      res = await doFetch();
+    } catch {
+      clearTokens();
+      window.dispatchEvent(new Event('hcp:logout'));
+    }
+  }
+
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as ErrorBody | null;
+    throw new ApiError(
+      res.status,
+      body?.error ?? 'error',
+      Array.isArray(body?.message) ? body!.message.join('; ') : body?.message ?? `HTTP ${res.status}`,
+    );
+  }
+  return res.json() as Promise<T>;
+}
+
+// ---------- typed endpoints ----------
+export const api = {
+  // auth
+  login: (username: string, password: string) =>
+    request<AuthResult>('/api/auth/login', { method: 'POST', body: { username, password }, auth: false }),
+  register: (username: string, password: string, email: string) =>
+    request<AuthResult>('/api/auth/register', { method: 'POST', body: { username, password, email }, auth: false }),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST', body: { refreshToken: getRefreshToken() }, auth: false }),
+  me: () => request<{ user: User }>('/api/auth/me'),
+  capabilities: () => request<Capabilities>('/api/auth/capabilities', { auth: false }),
+
+  // users & audit
+  users: () => request<{ users: User[] }>('/api/users'),
+  createUser: (u: { username: string; email?: string; password: string; role: string }) =>
+    request<{ id: number }>('/api/users', { method: 'POST', body: u }),
+  updateUser: (id: number, patch: { email?: string; password?: string; role?: string; isActive?: boolean }) =>
+    request<{ ok: boolean }>(`/api/users/${id}`, { method: 'PUT', body: patch }),
+  deleteUser: (id: number) => request<{ ok: boolean }>(`/api/users/${id}`, { method: 'DELETE' }),
+  audit: (limit = 100) => request<{ entries: AuditEntry[] }>(`/api/audit?limit=${limit}`),
+
+  // devices
+  devices: (q: { status?: string; search?: string; limit?: number } = {}) =>
+    request<{ devices: Device[]; total: number }>('/api/devices', { query: q }),
+  device: (id: number) => request<{ device: Device }>(`/api/devices/${id}`),
+  createDevice: (d: Partial<Device>) => request<{ device: Device }>('/api/devices', { method: 'POST', body: d }),
+  updateDevice: (id: number, d: Partial<Device>) => request<{ device: Device }>(`/api/devices/${id}`, { method: 'PUT', body: d }),
+  deleteDevice: (id: number) => request<{ ok: boolean }>(`/api/devices/${id}`, { method: 'DELETE' }),
+  deviceHistory: (id: number, limit = 500) =>
+    request<{ history: Array<{ status: string; latencyMs: number | null; collectedAt: string }> }>(
+      `/api/devices/${id}/history?limit=${limit}`,
+    ),
+  deviceStats: () => request<DeviceStats>('/api/devices/stats'),
+
+  // discovery
+  discoveryCapabilities: () => request<DiscoveryCapabilities>('/api/discovery/capabilities'),
+  startScan: (subnets?: string[], snmp = false) =>
+    request<{ runId: number; status: string; subnets: string[] }>('/api/discovery/scan', { method: 'POST', body: { subnets, snmp } }),
+  discoveryRuns: (limit = 25) => request<{ runs: DiscoveryRun[] }>(`/api/discovery/runs?limit=${limit}`),
+  runWatchdog: () => request<{ ok: boolean }>('/api/discovery/watchdog', { method: 'POST' }),
+
+  // topology
+  topology: () => request<TopologySnapshot>('/api/topology'),
+  createTopologyNode: (n: { deviceId?: number | null; label: string; nodeType?: string; x?: number; y?: number; color?: string }) =>
+    request<{ node: TopologySnapshot['nodes'][number] }>('/api/topology/nodes', { method: 'POST', body: n }),
+  createTopologyEdge: (e: { sourceNodeId: number; targetNodeId: number; label?: string }) =>
+    request<{ edge: TopologySnapshot['edges'][number] }>('/api/topology/edges', { method: 'POST', body: e }),
+  deleteTopologyNode: (id: number) => request<{ ok: boolean }>(`/api/topology/nodes/${id}`, { method: 'DELETE' }),
+  deleteTopologyEdge: (id: number) => request<{ ok: boolean }>(`/api/topology/edges/${id}`, { method: 'DELETE' }),
+  saveTopologyLayout: (positions: Array<{ id: number; x: number; y: number }>) =>
+    request<{ ok: boolean }>('/api/topology/layout', { method: 'PUT', body: { positions } }),
+
+  // docker
+  dockerHosts: () => request<{ hosts: DockerHost[] }>('/api/docker/hosts'),
+  createDockerHost: (h: { name: string; description?: string; host: string; port?: number; protocol?: string; enabled?: boolean }) =>
+    request<{ host: DockerHost }>('/api/docker/hosts', { method: 'POST', body: h }),
+  updateDockerHost: (id: number, h: Partial<{ name: string; host: string; port: number; protocol: string; enabled: boolean }>) =>
+    request<{ host: DockerHost }>(`/api/docker/hosts/${id}`, { method: 'PUT', body: h }),
+  deleteDockerHost: (id: number) => request<{ ok: boolean }>(`/api/docker/hosts/${id}`, { method: 'DELETE' }),
+  testDockerHost: (id: number) => request<Record<string, unknown>>(`/api/docker/hosts/${id}/test`, { method: 'POST' }),
+  containers: (hostId: number) => request<{ host: { id: number; name: string }; containers: DockerContainer[] }>(
+    `/api/docker/hosts/${hostId}/containers`,
+  ),
+  container: (hostId: number, cid: string) =>
+    request<{ container: Record<string, unknown> & { stats: ContainerStats } }>(`/api/docker/hosts/${hostId}/containers/${cid}`),
+  containerLogs: (hostId: number, cid: string, tail = 200) =>
+    request<{ logs: string }>(`/api/docker/hosts/${hostId}/containers/${cid}/logs?tail=${tail}`),
+  containerAction: (hostId: number, cid: string, action: 'start' | 'stop' | 'restart' | 'pause' | 'unpause') =>
+    request<{ ok: boolean }>(`/api/docker/hosts/${hostId}/containers/${cid}/${action}`, { method: 'POST' }),
+  removeContainer: (hostId: number, cid: string, force = true) =>
+    request<{ ok: boolean }>(`/api/docker/hosts/${hostId}/containers/${cid}?force=${force}`, { method: 'DELETE' }),
+  images: (hostId: number) => request<{ images: DockerImage[] }>(`/api/docker/hosts/${hostId}/images`),
+  volumes: (hostId: number) => request<{ volumes: DockerVolume[] }>(`/api/docker/hosts/${hostId}/volumes`),
+  networks: (hostId: number) => request<{ networks: DockerNetwork[] }>(`/api/docker/hosts/${hostId}/networks`),
+  dockerInfo: (hostId: number) => request<{ info: DockerInfo }>(`/api/docker/hosts/${hostId}/info`),
+
+  // monitoring
+  monitoringHosts: () => request<{ hosts: ManagedHost[] }>('/api/monitoring/hosts'),
+  createMonitoringHost: (h: { name: string; address: string; hostType?: string; agentUrl?: string; scrapeIntervalMs?: number; enabled?: boolean }) =>
+    request<{ host: ManagedHost & { agentToken?: string } }>('/api/monitoring/hosts', { method: 'POST', body: h }),
+  updateMonitoringHost: (id: number, h: Partial<ManagedHost>) =>
+    request<{ host: ManagedHost }>(`/api/monitoring/hosts/${id}`, { method: 'PUT', body: h }),
+  deleteMonitoringHost: (id: number) => request<{ ok: boolean }>(`/api/monitoring/hosts/${id}`, { method: 'DELETE' }),
+  rotateToken: (id: number) => request<{ ok: boolean }>(`/api/monitoring/hosts/${id}/rotate-token`, { method: 'POST' }),
+  collectNow: () => request<{ ok: boolean; scraped: number }>('/api/monitoring/collect', { method: 'POST' }),
+  overview: () => request<{ hosts: HostOverview[] }>('/api/monitoring/overview'),
+  metricLatest: (hostId: number, names?: string[]) =>
+    request<{ metrics: MetricSample[] }>(`/api/monitoring/hosts/${hostId}/metrics/latest`, {
+      query: names ? { names: names.join(',') } : undefined,
+    }),
+  metricRange: (hostId: number, name: string, from: string, to: string, limit = 2000) =>
+    request<{ host: { id: number; name: string }; metric: string; points: MetricPoint[] }>(
+      `/api/monitoring/hosts/${hostId}/metrics?name=${encodeURIComponent(name)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&limit=${limit}`,
+    ),
+  metricNames: (hostId: number) => request<{ names: string[] }>(`/api/monitoring/hosts/${hostId}/metrics/names`),
+
+  // storage
+  disks: (hostId: number) => request<{ host: { id: number; name: string }; disks: DiskRecord[] }>(`/api/storage/hosts/${hostId}/disks`),
+  filesystems: (hostId: number) =>
+    request<{ host: { id: number; name: string }; filesystems: FilesystemRecord[] }>(`/api/storage/hosts/${hostId}/filesystems`),
+  storageSummary: () => request<{ hosts: StorageSummaryHost[]; totals: { totalBytes: number; usedBytes: number; smartFailures: number } }>('/api/storage/summary'),
+
+  // alerts
+  alertRules: () => request<{ rules: AlertRule[] }>('/api/alerts/rules'),
+  createAlertRule: (r: { name: string; description?: string; severity: string; condition: Record<string, unknown>; enabled?: boolean; cooldownSeconds?: number; throttleSeconds?: number }) =>
+    request<{ rule: AlertRule }>('/api/alerts/rules', { method: 'POST', body: r }),
+  updateAlertRule: (id: number, r: Partial<AlertRule>) =>
+    request<{ rule: AlertRule }>(`/api/alerts/rules/${id}`, { method: 'PUT', body: r }),
+  deleteAlertRule: (id: number) => request<{ ok: boolean }>(`/api/alerts/rules/${id}`, { method: 'DELETE' }),
+  channels: () => request<{ channels: NotificationChannel[] }>('/api/alerts/channels'),
+  createChannel: (c: { name: string; type: string; config: Record<string, unknown>; enabled?: boolean }) =>
+    request<{ channel: NotificationChannel }>('/api/alerts/channels', { method: 'POST', body: c }),
+  updateChannel: (id: number, c: Partial<NotificationChannel>) =>
+    request<{ channel: NotificationChannel }>(`/api/alerts/channels/${id}`, { method: 'PUT', body: c }),
+  deleteChannel: (id: number) => request<{ ok: boolean }>(`/api/alerts/channels/${id}`, { method: 'DELETE' }),
+  testChannel: (id: number) => request<Record<string, unknown>>(`/api/alerts/channels/${id}/test`, { method: 'POST' }),
+  alerts: (q: { status?: string; severity?: string; limit?: number } = {}) =>
+    request<{ alerts: Alert[] }>('/api/alerts', { query: q }),
+  acknowledgeAlert: (id: number) => request<{ alert: Alert }>(`/api/alerts/${id}/acknowledge`, { method: 'PATCH' }),
+  resolveAlert: (id: number) => request<{ alert: Alert }>(`/api/alerts/${id}/resolve`, { method: 'PATCH' }),
+
+  // automation
+  automations: () => request<{ automations: Automation[] }>('/api/automations'),
+  createAutomation: (a: Partial<Automation>) => request<{ automation: Automation }>('/api/automations', { method: 'POST', body: a }),
+  updateAutomation: (id: number, a: Partial<Automation>) =>
+    request<{ automation: Automation }>(`/api/automations/${id}`, { method: 'PUT', body: a }),
+  deleteAutomation: (id: number) => request<{ ok: boolean }>(`/api/automations/${id}`, { method: 'DELETE' }),
+  automationRuns: (automationId?: number, limit = 50) =>
+    request<{ runs: AutomationRun[] }>('/api/automations/runs', { query: { automationId, limit } }),
+  testAutomation: (id: number) => request<{ ok: boolean; message: string }>(`/api/automations/${id}/test`, { method: 'POST' }),
+
+  // events
+  events: (limit = 100) => request<{ events: DomainEvent[] }>(`/api/events?limit=${limit}`),
+  latestEventId: () => request<{ latestId: string }>('/api/events/latest-id'),
+
+  // system
+  systemStatus: () => request<SystemStatus>('/api/system/status'),
+  systemInfo: () => request<SystemInfo>('/api/system/info'),
+  systemCapabilities: () => request<SystemCapabilities>('/api/system/capabilities'),
+  health: () => request<{ ok: boolean; time: string }>('/api/health', { auth: false }),
+};

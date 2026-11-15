@@ -1,0 +1,17 @@
+node_modules/
+dist/
+build/
+coverage/
+*.log
+.env
+.env.local
+data/
+*.db
+*.db-journal
+tmp/
+.vscode/
+.idea/
+.DS_Store
+*.tsbuildinfo
+# Local deployment notes contain real host credentials and agent tokens.
+DEPLOY-*.md
