@@ -3,7 +3,8 @@ import type {
   ContainerStats, Device, DeviceStats, DiscoveryCapabilities, DiscoveryRun, DiskRecord,
   DockerContainer, DockerHost, DockerImage, DockerInfo, DockerNetwork, DockerVolume,
   DomainEvent, FilesystemRecord, HostOverview, ManagedHost, MetricPoint, MetricSample,
-  NotificationChannel, StorageSummaryHost, SystemCapabilities, SystemInfo, SystemStatus,
+  NodeDetail, NotificationChannel, StorageSummaryHost, SystemCapabilities, SystemInfo,
+  SystemStatus, TopologyEdge, TopologyGroup, TopologyInterface, TopologyNode,
   TopologySnapshot, User, ErrorBody,
 } from './types';
 
@@ -155,14 +156,53 @@ export const api = {
 
   // topology
   topology: () => request<TopologySnapshot>('/api/topology'),
+  topologyNodeDetail: (id: number) => request<NodeDetail>(`/api/topology/nodes/${id}`),
   createTopologyNode: (n: { deviceId?: number | null; label: string; nodeType?: string; x?: number; y?: number; color?: string }) =>
-    request<{ node: TopologySnapshot['nodes'][number] }>('/api/topology/nodes', { method: 'POST', body: n }),
-  createTopologyEdge: (e: { sourceNodeId: number; targetNodeId: number; label?: string }) =>
-    request<{ edge: TopologySnapshot['edges'][number] }>('/api/topology/edges', { method: 'POST', body: e }),
+    request<{ node: TopologyNode }>('/api/topology/nodes', { method: 'POST', body: n }),
+  updateTopologyNode: (id: number, patch: { label?: string; nodeType?: string; x?: number; y?: number; color?: string }) =>
+    request<{ node: TopologyNode }>(`/api/topology/nodes/${id}`, { method: 'PUT', body: patch }),
   deleteTopologyNode: (id: number) => request<{ ok: boolean }>(`/api/topology/nodes/${id}`, { method: 'DELETE' }),
+  createTopologyEdge: (e: {
+    sourceNodeId: number; targetNodeId: number; label?: string;
+    sourceInterface?: string; targetInterface?: string;
+    speedMbps?: number | null; linkType?: 'physical' | 'logical'; confidence?: number;
+  }) => request<{ edge: TopologyEdge }>('/api/topology/edges', { method: 'POST', body: e }),
+  updateTopologyEdge: (id: number, patch: {
+    label?: string; sourceInterface?: string; targetInterface?: string;
+    speedMbps?: number | null; linkType?: 'physical' | 'logical'; confidence?: number;
+  }) => request<{ edge: TopologyEdge }>(`/api/topology/edges/${id}`, { method: 'PUT', body: patch }),
   deleteTopologyEdge: (id: number) => request<{ ok: boolean }>(`/api/topology/edges/${id}`, { method: 'DELETE' }),
   saveTopologyLayout: (positions: Array<{ id: number; x: number; y: number }>) =>
     request<{ ok: boolean }>('/api/topology/layout', { method: 'PUT', body: { positions } }),
+
+  // topology: interfaces
+  topologyInterfaces: (nodeId?: number) =>
+    request<{ interfaces: TopologyInterface[] }>(`/api/topology/interfaces${nodeId ? `?nodeId=${nodeId}` : ''}`),
+  createTopologyInterface: (i: {
+    nodeId: number; name: string; mac?: string; ip?: string; speedMbps?: number | null;
+    status?: string; vlanId?: number | null; ifType?: string;
+  }) => request<{ interface: TopologyInterface }>('/api/topology/interfaces', { method: 'POST', body: i }),
+  updateTopologyInterface: (id: number, patch: {
+    name?: string; mac?: string; ip?: string; speedMbps?: number | null;
+    status?: string; vlanId?: number | null; ifType?: string;
+  }) => request<{ interface: TopologyInterface }>(`/api/topology/interfaces/${id}`, { method: 'PUT', body: patch }),
+  deleteTopologyInterface: (id: number) => request<{ ok: boolean }>(`/api/topology/interfaces/${id}`, { method: 'DELETE' }),
+
+  // topology: groups
+  topologyGroups: () => request<{ groups: TopologyGroup[] }>('/api/topology/groups'),
+  createTopologyGroup: (g: { name: string; description?: string; color?: string }) =>
+    request<{ group: TopologyGroup }>('/api/topology/groups', { method: 'POST', body: g }),
+  updateTopologyGroup: (id: number, patch: { name?: string; description?: string; color?: string }) =>
+    request<{ group: TopologyGroup }>(`/api/topology/groups/${id}`, { method: 'PUT', body: patch }),
+  deleteTopologyGroup: (id: number) => request<{ ok: boolean }>(`/api/topology/groups/${id}`, { method: 'DELETE' }),
+  assignNodeToGroup: (nodeId: number, groupId: number) =>
+    request<{ ok: boolean }>(`/api/topology/nodes/${nodeId}/groups/${groupId}`, { method: 'POST' }),
+  unassignNodeFromGroup: (nodeId: number, groupId: number) =>
+    request<{ ok: boolean }>(`/api/topology/nodes/${nodeId}/groups/${groupId}`, { method: 'DELETE' }),
+
+  // topology: discovery
+  discoverLinks: () =>
+    request<{ status: string; message: string }>('/api/topology/discover-links', { method: 'POST' }),
 
   // docker
   dockerHosts: () => request<{ hosts: DockerHost[] }>('/api/docker/hosts'),

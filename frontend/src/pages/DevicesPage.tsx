@@ -9,8 +9,8 @@ import { fromNow, statusClass } from '../lib/format';
 import type { Device, DeviceType } from '../api/types';
 
 const DEVICE_TYPES: DeviceType[] = [
-  'router', 'switch', 'server', 'workstation', 'nas', 'iot',
-  'printer', 'phone', 'laptop', 'tablet', 'unknown',
+  'router', 'switch', 'firewall', 'server', 'nas', 'workstation',
+  'laptop', 'smartphone', 'printer', 'ap', 'iot', 'camera', 'vm', 'unknown',
 ];
 
 const POLL = 20000;

@@ -2,6 +2,8 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { TopologyService } from './topology.service.js';
 import { auditRequest } from '../../plugins/auth.js';
+import { getConfig } from '../../config.js';
+import { logger } from '../../logger.js';
 
 const nodeSchema = z.object({
   deviceId: z.coerce.number().int().nullable().optional(),
@@ -14,6 +16,7 @@ const nodeSchema = z.object({
 
 const updateNodeSchema = z.object({
   label: z.string().min(1).max(128).optional(),
+  nodeType: z.string().max(32).optional(),
   x: z.coerce.number().min(-10000).max(10000).optional(),
   y: z.coerce.number().min(-10000).max(10000).optional(),
   color: z.string().max(16).optional(),
@@ -23,25 +26,85 @@ const edgeSchema = z.object({
   sourceNodeId: z.coerce.number().int(),
   targetNodeId: z.coerce.number().int(),
   label: z.string().max(64).optional(),
+  sourceInterface: z.string().max(128).optional(),
+  targetInterface: z.string().max(128).optional(),
+  speedMbps: z.coerce.number().int().min(0).max(1_000_000).nullable().optional(),
+  linkType: z.enum(['physical', 'logical']).optional(),
+  confidence: z.coerce.number().min(0).max(1).optional(),
+});
+
+const updateEdgeSchema = z.object({
+  label: z.string().max(64).optional(),
+  sourceInterface: z.string().max(128).optional(),
+  targetInterface: z.string().max(128).optional(),
+  speedMbps: z.coerce.number().int().min(0).max(1_000_000).nullable().optional(),
+  linkType: z.enum(['physical', 'logical']).optional(),
+  confidence: z.coerce.number().min(0).max(1).optional(),
 });
 
 const layoutSchema = z.object({
   positions: z.array(z.object({ id: z.coerce.number().int(), x: z.coerce.number(), y: z.coerce.number() })).max(500),
 });
 
+const interfaceSchema = z.object({
+  nodeId: z.coerce.number().int(),
+  name: z.string().min(1).max(128),
+  mac: z.string().max(32).optional(),
+  ip: z.string().max(64).optional(),
+  speedMbps: z.coerce.number().int().min(0).max(1_000_000).nullable().optional(),
+  status: z.enum(['up', 'down', 'unknown']).optional(),
+  vlanId: z.coerce.number().int().min(1).max(4095).nullable().optional(),
+  ifType: z.string().max(32).optional(),
+});
+
+const updateInterfaceSchema = z.object({
+  name: z.string().min(1).max(128).optional(),
+  mac: z.string().max(32).optional(),
+  ip: z.string().max(64).optional(),
+  speedMbps: z.coerce.number().int().min(0).max(1_000_000).nullable().optional(),
+  status: z.enum(['up', 'down', 'unknown']).optional(),
+  vlanId: z.coerce.number().int().min(1).max(4095).nullable().optional(),
+  ifType: z.string().max(32).optional(),
+});
+
+const groupSchema = z.object({
+  name: z.string().min(1).max(64),
+  description: z.string().max(255).optional(),
+  color: z.string().max(16).optional(),
+});
+
+const updateGroupSchema = z.object({
+  name: z.string().min(1).max(64).optional(),
+  description: z.string().max(255).optional(),
+  color: z.string().max(16).optional(),
+});
+
 export async function topologyRoutes(app: FastifyInstance): Promise<void> {
-  const topology = new TopologyService(app.db);
+  const topology = new TopologyService(app.db, app.ctx.events);
+  const snmpOptions = () => ({
+    enabled: Boolean(process.env.SNMP_COMMUNITY),
+    community: process.env.SNMP_COMMUNITY || 'public',
+  });
 
   app.get('/api/topology', { preHandler: app.requirePerm('topology:read') }, async (request, reply) => {
     await topology.syncFromDevices();
     return reply.send(await topology.getSnapshot());
   });
 
+  // ---------- nodes ----------
+
   app.post('/api/topology/nodes', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
     const body = nodeSchema.parse(request.body);
     const node = await topology.createNode(body);
     await auditRequest(app, request, 'topology.node.create', 'topology', node.id);
     return reply.code(201).send({ node });
+  });
+
+  app.get('/api/topology/nodes/:id', { preHandler: app.requirePerm('topology:read') }, async (request, reply) => {
+    const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
+    const detail = await topology.getNodeDetail(params.id);
+    if (!detail) return reply.code(404).send({ error: 'node not found' });
+    return reply.send(detail);
   });
 
   app.put('/api/topology/nodes/:id', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
@@ -60,6 +123,8 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     return reply.send({ ok: true });
   });
 
+  // ---------- edges ----------
+
   app.post('/api/topology/edges', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
     const body = edgeSchema.parse(request.body);
     if (body.sourceNodeId === body.targetNodeId) {
@@ -68,6 +133,15 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     const edge = await topology.createEdge(body);
     await auditRequest(app, request, 'topology.edge.create', 'topology', edge.id);
     return reply.code(201).send({ edge });
+  });
+
+  app.put('/api/topology/edges/:id', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
+    const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
+    const body = updateEdgeSchema.parse(request.body);
+    const edge = await topology.updateEdge(params.id, body);
+    if (!edge) return reply.code(404).send({ error: 'edge not found' });
+    await auditRequest(app, request, 'topology.edge.update', 'topology', edge.id, body);
+    return reply.send({ edge });
   });
 
   app.delete('/api/topology/edges/:id', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
@@ -83,5 +157,122 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     await topology.saveLayout(body.positions);
     await auditRequest(app, request, 'topology.layout.save', 'topology');
     return reply.send({ ok: true, saved: body.positions.length });
+  });
+
+  // ---------- interfaces ----------
+
+  app.get('/api/topology/interfaces', { preHandler: app.requirePerm('topology:read') }, async (request, reply) => {
+    const q = z.object({ nodeId: z.coerce.number().int().optional() }).parse(request.query);
+    return reply.send({ interfaces: await topology.listInterfaces(q.nodeId) });
+  });
+
+  app.post('/api/topology/interfaces', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
+    const body = interfaceSchema.parse(request.body);
+    const iface = await topology.createInterface(body);
+    await auditRequest(app, request, 'topology.interface.create', 'topology', iface.id);
+    return reply.code(201).send({ interface: iface });
+  });
+
+  app.put('/api/topology/interfaces/:id', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
+    const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
+    const body = updateInterfaceSchema.parse(request.body);
+    const iface = await topology.updateInterface(params.id, body);
+    if (!iface) return reply.code(404).send({ error: 'interface not found' });
+    await auditRequest(app, request, 'topology.interface.update', 'topology', iface.id, body);
+    return reply.send({ interface: iface });
+  });
+
+  app.delete('/api/topology/interfaces/:id', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
+    const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
+    const ok = await topology.deleteInterface(params.id);
+    if (!ok) return reply.code(404).send({ error: 'interface not found' });
+    await auditRequest(app, request, 'topology.interface.delete', 'topology', params.id);
+    return reply.send({ ok: true });
+  });
+
+  // ---------- groups ----------
+
+  app.get('/api/topology/groups', { preHandler: app.requirePerm('topology:read') }, async (request, reply) => {
+    return reply.send({ groups: await topology.listGroups() });
+  });
+
+  app.post('/api/topology/groups', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
+    const body = groupSchema.parse(request.body);
+    const group = await topology.createGroup(body);
+    await auditRequest(app, request, 'topology.group.create', 'topology', group.id);
+    return reply.code(201).send({ group });
+  });
+
+  app.put('/api/topology/groups/:id', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
+    const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
+    const body = updateGroupSchema.parse(request.body);
+    const group = await topology.updateGroup(params.id, body);
+    if (!group) return reply.code(404).send({ error: 'group not found' });
+    await auditRequest(app, request, 'topology.group.update', 'topology', group.id, body);
+    return reply.send({ group });
+  });
+
+  app.delete('/api/topology/groups/:id', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
+    const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
+    const ok = await topology.deleteGroup(params.id);
+    if (!ok) return reply.code(404).send({ error: 'group not found' });
+    await auditRequest(app, request, 'topology.group.delete', 'topology', params.id);
+    return reply.send({ ok: true });
+  });
+
+  app.post(
+    '/api/topology/nodes/:nodeId/groups/:groupId',
+    { preHandler: app.requirePerm('topology:write') },
+    async (request, reply) => {
+      const params = z
+        .object({ nodeId: z.coerce.number().int(), groupId: z.coerce.number().int() })
+        .parse(request.params);
+      await topology.assignNodeToGroup(params.nodeId, params.groupId);
+      await auditRequest(app, request, 'topology.group.assign', 'topology', params.groupId, {
+        nodeId: params.nodeId,
+      });
+      return reply.send({ ok: true });
+    },
+  );
+
+  app.delete(
+    '/api/topology/nodes/:nodeId/groups/:groupId',
+    { preHandler: app.requirePerm('topology:write') },
+    async (request, reply) => {
+      const params = z
+        .object({ nodeId: z.coerce.number().int(), groupId: z.coerce.number().int() })
+        .parse(request.params);
+      await topology.unassignNodeFromGroup(params.nodeId, params.groupId);
+      await auditRequest(app, request, 'topology.group.unassign', 'topology', params.groupId, {
+        nodeId: params.nodeId,
+      });
+      return reply.send({ ok: true });
+    },
+  );
+
+  // ---------- discovery ----------
+
+  app.post('/api/topology/discover-links', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
+    const cfg = getConfig();
+    const snmp = snmpOptions();
+    if (!snmp.enabled) {
+      return reply.code(400).send({
+        error: 'snmp_disabled',
+        message: 'SNMP не настроен (переменная окружения SNMP_COMMUNITY) — обнаружение связей недоступно',
+      });
+    }
+    void (async () => {
+      try {
+        const result = await topology.discoverLinks({
+          ...snmp,
+          timeoutMs: cfg.DISCOVERY_PING_TIMEOUT_MS + 2500,
+        });
+        logger.info(result, 'link discovery done');
+      } catch (err) {
+        logger.error(err, 'link discovery failed');
+      }
+    })();
+    await auditRequest(app, request, 'topology.discover.links', 'topology');
+    return reply.code(202).send({ status: 'running', message: 'Обнаружение связей запущено (LLDP + Bridge MIB)' });
   });
 }

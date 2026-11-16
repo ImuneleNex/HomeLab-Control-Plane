@@ -4,8 +4,9 @@ export type Role = 'admin' | 'operator' | 'viewer';
 export type Severity = 'info' | 'warning' | 'critical';
 export type DeviceStatus = 'online' | 'offline' | 'unknown';
 export type DeviceType =
-  | 'router' | 'switch' | 'server' | 'workstation' | 'nas' | 'iot'
-  | 'printer' | 'phone' | 'laptop' | 'tablet' | 'unknown';
+  | 'router' | 'switch' | 'firewall' | 'server' | 'nas' | 'workstation'
+  | 'laptop' | 'smartphone' | 'printer' | 'ap' | 'iot' | 'camera' | 'vm'
+  | 'unknown';
 
 // ---------- auth ----------
 export interface User {
@@ -44,6 +45,10 @@ export interface Device {
   notes: string;
   isManaged: boolean;
   isMonitored: boolean;
+  model: string;
+  typeSource: string;
+  typeConfidence: number;
+  subnet: string;
   metadata: Record<string, unknown>;
   firstSeenAt: string | null;
   lastSeenAt: string | null;
@@ -79,6 +84,22 @@ export interface DiscoveryRun {
 }
 
 // ---------- topology ----------
+export interface DeviceSummary {
+  id: number;
+  name: string;
+  ip: string;
+  mac: string;
+  hostname: string;
+  vendor: string;
+  model: string;
+  os: string;
+  deviceType: DeviceType;
+  status: DeviceStatus;
+  typeSource: string;
+  typeConfidence: number;
+  subnet: string;
+}
+
 export interface TopologyNode {
   id: number;
   deviceId: number | null;
@@ -89,6 +110,7 @@ export interface TopologyNode {
   color: string;
   createdAt: string;
   updatedAt: string;
+  device?: DeviceSummary | null;
 }
 
 export interface TopologyEdge {
@@ -97,12 +119,86 @@ export interface TopologyEdge {
   targetNodeId: number;
   label: string;
   kind: string;
+  sourceInterface: string;
+  targetInterface: string;
+  speedMbps: number | null;
+  linkType: 'physical' | 'logical' | null;
+  confidence: number;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface TopologyInterface {
+  id: number;
+  nodeId: number;
+  name: string;
+  mac: string;
+  ip: string;
+  speedMbps: number | null;
+  status: string;
+  vlanId: number | null;
+  ifType: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TopologyGroup {
+  id: number;
+  name: string;
+  description: string;
+  color: string;
+  createdAt: string;
+  updatedAt: string;
+  nodeIds: number[];
+}
+
+export interface TopologyHistoryEntry {
+  id: number;
+  nodeId: number;
+  field: string;
+  oldValue: string;
+  newValue: string;
+  changedAt: string;
+}
+
+export interface NodeConnection {
+  edge: TopologyEdge;
+  peer: {
+    id: number;
+    label: string;
+    nodeType: string;
+    device?: DeviceSummary | null;
+  };
+}
+
+export interface NodeDetail {
+  node: TopologyNode;
+  interfaces: TopologyInterface[];
+  connections: NodeConnection[];
+  history: TopologyHistoryEntry[];
+  metrics: {
+    cpu: number | null;
+    memUsagePercent: number | null;
+    memUsedBytes: number | null;
+    memTotalBytes: number | null;
+    netRxBytesPerSec: number | null;
+    netTxBytesPerSec: number | null;
+    uptimeSeconds: number | null;
+    tempCelsius: number | null;
+  } | null;
+}
+
+export interface SubnetInfo {
+  subnet: string;
+  deviceCount: number;
 }
 
 export interface TopologySnapshot {
   nodes: TopologyNode[];
   edges: TopologyEdge[];
+  groups: TopologyGroup[];
+  subnets: SubnetInfo[];
+  updatedAt: string;
 }
 
 // ---------- docker ----------

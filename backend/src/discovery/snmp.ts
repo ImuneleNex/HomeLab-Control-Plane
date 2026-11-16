@@ -3,6 +3,7 @@ import { logger } from '../logger.js';
 export interface SnmpFacts {
   sysName: string;
   sysDescr: string;
+  sysObjectID: string;
   sysUpTime: number | null;
   vendor: string;
 }
@@ -41,13 +42,15 @@ export class SnmpProbe {
         getOid(session, '1.3.6.1.2.1.1.5.0'), // sysName
         getOid(session, '1.3.6.1.2.1.1.1.0'), // sysDescr
         getOid(session, '1.3.6.1.2.1.1.3.0'), // sysUpTime (ticks)
+        getOid(session, '1.3.6.1.2.1.1.2.0'), // sysObjectID
       ]);
       session.close();
-      const [name, desc, up] = results.map((r) => (r.status === 'fulfilled' ? r.value : undefined));
-      if (!name && !desc && !up) return null;
+      const [name, desc, up, oid] = results.map((r) => (r.status === 'fulfilled' ? r.value : undefined));
+      if (!name && !desc && !up && !oid) return null;
       return {
         sysName: name ? String(name) : '',
         sysDescr: desc ? String(desc) : '',
+        sysObjectID: oid ? String(oid) : '',
         sysUpTime: up ? Number(up) : null,
         vendor: extractVendor(desc ? String(desc) : ''),
       };
