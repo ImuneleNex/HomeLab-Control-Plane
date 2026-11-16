@@ -45,8 +45,11 @@
 |---|---|---|
 | GET | `/api/devices?status=&deviceType=&source=&search=&limit=&offset=` | список `{devices, total}` |
 | GET | `/api/devices/:id` | одно устройство `{device}` |
-| POST | `/api/devices` | создать (имя/ip/mac/deviceType/os/notes/isManaged/isMonitored) → 201 `{device}` |
+| POST | `/api/devices` | создать (имя/ip/mac/deviceType/os/notes/isManaged/isMonitored; модель/тип классифицируются автоматически) → 201 `{device}` |
 | PUT | `/api/devices/:id` | обновить `{device}` |
+
+Поля классификации в ответе: `model`, `typeSource` (oui/hostname/snmp_sysdescr/snmp_sysobjectid/http/ssh/mdns/manual/unknown), `typeConfidence` (0..1), `subnet`.
+Категории: `router | switch | firewall | server | nas | workstation | laptop | smartphone | printer | ap | iot | camera | vm | unknown`.
 | DELETE | `/api/devices/:id` | удалить `{ok}` |
 | POST | `/api/devices/:id/refresh` | перепроверить статус `{device}` |
 | GET | `/api/devices/:id/history?limit=` | история статусов `{history}` |
@@ -63,14 +66,55 @@
 
 ## Топология
 
-| Метод | Путь | Право | Описание |
-|---|---|---|---|
-| GET | `/api/topology` | topology:read | `{nodes, edges}` |
-| POST | `/api/topology/nodes` | topology:manage | `{deviceId?, label, nodeType?, x?, y?, color?}` |
-| DELETE | `/api/topology/nodes/:id` | topology:manage | `{ok}` |
-| POST | `/api/topology/edges` | topology:manage | `{sourceNodeId, targetNodeId, label?}` |
-| DELETE | `/api/topology/edges/:id` | topology:manage | `{ok}` |
-| PUT | `/api/topology/layout` | topology:manage | `{positions: [{id, x, y}]}` |
+Права: чтение — `topology:read` (все роли), запись — `topology:write` (admin, operator).
+
+Снапшот `GET /api/topology` дополнительно содержит обогащённые данные:
+
+```json
+{
+  "nodes": [{ "id": 1, "deviceId": 5, "label": "core-sw", "nodeType": "switch",
+              "x": 120, "y": 80, "color": "#d29922",
+              "device": { "id": 5, "name": "core-sw", "ip": "10.0.0.1", "mac": "",
+                          "hostname": "", "vendor": "Cisco", "model": "C2960X",
+                          "os": "Cisco IOS", "deviceType": "switch", "status": "online",
+                          "typeSource": "snmp_sysdescr", "typeConfidence": 0.85,
+                          "subnet": "10.0.0.0/24" } }],
+  "edges": [{ "id": 1, "sourceNodeId": 1, "targetNodeId": 2, "label": "uplink",
+              "kind": "manual", "sourceInterface": "Gi0/1", "targetInterface": "eth0",
+              "speedMbps": 1000, "linkType": "physical", "confidence": 0.9 }],
+  "groups": [{ "id": 1, "name": "Серверная", "description": "", "color": "#3fb950",
+               "nodeIds": [3, 4] }],
+  "subnets": [{ "subnet": "10.0.0.0/24", "deviceCount": 5 }],
+  "updatedAt": "2026-11-15T10:00:00.000Z"
+}
+```
+
+| Метод | Путь | Описание |
+|---|---|---|
+| GET | `/api/topology` | снапшот `{nodes, edges, groups, subnets, updatedAt}` (синхронизирует узлы с устройствами) |
+| GET | `/api/topology/nodes/:id` | детали узла: `{node, interfaces, connections, history, metrics}` (метрики — только для узлов с устройством) |
+| POST | `/api/topology/nodes` | создать узел `{deviceId?, label, nodeType?, x?, y?, color?}` → 201 `{node}` |
+| PUT | `/api/topology/nodes/:id` | обновить `{label?, nodeType?, x?, y?, color?}` → `{node}` |
+| DELETE | `/api/topology/nodes/:id` | удалить узел и связанные рёбра → `{ok}` |
+| POST | `/api/topology/edges` | создать ребро `{sourceNodeId, targetNodeId, label?, sourceInterface?, targetInterface?, speedMbps?, linkType? ('physical'|'logical'), confidence?}` → 201 `{edge}` |
+| PUT | `/api/topology/edges/:id` | обновить ребро (те же поля, что в POST) → `{edge}` |
+| DELETE | `/api/topology/edges/:id` | удалить ребро → `{ok}` |
+| PUT | `/api/topology/layout` | массовое сохранение позиций `{positions: [{id, x, y}]}` → `{ok, saved}` |
+| GET | `/api/topology/interfaces?nodeId=` | список интерфейсов `{interfaces}` |
+| POST | `/api/topology/interfaces` | создать `{nodeId, name, mac?, ip?, speedMbps?, status? ('up'|'down'|'unknown'), vlanId?, ifType?}` → 201 `{interface}` |
+| PUT | `/api/topology/interfaces/:id` | обновить интерфейс → `{interface}` |
+| DELETE | `/api/topology/interfaces/:id` | удалить → `{ok}` |
+| GET | `/api/topology/groups` | список групп `{groups}` (каждая — с `nodeIds`) |
+| POST | `/api/topology/groups` | создать `{name, description?, color?}` → 201 `{group}` |
+| PUT | `/api/topology/groups/:id` | обновить → `{group}` |
+| DELETE | `/api/topology/groups/:id` | удалить (связи с узлами очищаются) → `{ok}` |
+| POST | `/api/topology/nodes/:nodeId/groups/:groupId` | добавить узел в группу → `{ok}` |
+| DELETE | `/api/topology/nodes/:nodeId/groups/:groupId` | исключить узел из группы → `{ok}` |
+| POST | `/api/topology/discover-links` | асинхронное обнаружение связей (LLDP-MIB + BRIDGE-MIB, требует `SNMP_COMMUNITY`) → 202 `{status, message}`; без SNMP — 400 `snmp_disabled` |
+
+Категории устройств (`deviceType`): `router | switch | firewall | server | nas | workstation |
+laptop | smartphone | printer | ap | iot | camera | vm | unknown`. Тип ребра `kind`:
+`manual | lldp | snmp` (источник создания).
 
 ## Docker
 

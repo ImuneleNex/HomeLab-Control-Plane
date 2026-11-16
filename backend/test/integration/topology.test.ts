@@ -45,6 +45,41 @@ describe('topology API', () => {
     expect(body.subnets.some((s) => s.subnet === '192.168.1.0/24')).toBe(true);
   });
 
+  it('returns node detail with metrics for a device-backed node', async () => {
+    const devId = await createDevice('192.168.2.1', 'metric-host', 'server');
+    const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number; deviceId: number | null }> };
+    const node = nodes.find((n) => n.deviceId === devId)!;
+    expect(node).toBeDefined();
+
+    // Insert a canonical metric sample so the detail endpoint exercises the
+    // metrics query path (regression: bind-param count mismatch in SQLite).
+    const now = new Date().toISOString();
+    await t.db.execute(
+      `INSERT INTO metrics (host_id, name, value, unit, collected_at) VALUES (?, ?, ?, ?, ?)`,
+      [devId, 'cpu.usage_percent', 42.5, '%', now],
+    );
+    await t.db.execute(
+      `INSERT INTO metrics (host_id, name, value, unit, collected_at) VALUES (?, ?, ?, ?, ?)`,
+      [devId, 'mem.usage_percent', 61.2, '%', now],
+    );
+
+    const res = await t.app.inject({
+      method: 'GET',
+      url: `/api/topology/nodes/${node.id}`,
+      headers: headers(),
+    });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body) as {
+      node: { device: { name: string } };
+      metrics: { cpu: number | null; memUsagePercent: number | null } | null;
+    };
+    expect(body.node.device.name).toBe('metric-host');
+    expect(body.metrics).not.toBeNull();
+    expect(body.metrics!.cpu).toBe(42.5);
+    expect(body.metrics!.memUsagePercent).toBe(61.2);
+  });
+
   it('creates a manual node with custom type', async () => {
     const res = await t.app.inject({
       method: 'POST',

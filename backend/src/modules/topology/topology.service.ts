@@ -663,7 +663,7 @@ export class TopologyService {
   async readDeviceMetrics(deviceId: number): Promise<NodeDetail['metrics']> {
     const rows = await this.db.query<{ name: string; value: number; unit: string }>(
       `SELECT name, value, unit FROM metrics
-       WHERE host_id = ? AND name IN (?, ?, ?, ?, ?, ?, ?)
+       WHERE host_id = ? AND name IN (?, ?, ?, ?, ?, ?, ?, ?)
        AND collected_at = (SELECT MAX(collected_at) FROM metrics WHERE host_id = ?)
        LIMIT 16`,
       [
