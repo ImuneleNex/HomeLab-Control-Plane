@@ -4,14 +4,27 @@ import { NetworkScanner } from '../../src/discovery/scanner.js';
 import type { Executor } from '../../src/discovery/executor.js';
 
 /**
- * Fake executor: simulates `ping` and `arp -a` on Windows. The scanner
- * never spawns real binaries in these tests.
+ * Fake executor: simulates `ping` plus the ARP table in both formats the
+ * scanner may read — `arp -a` (Windows) and `ip neigh` (Linux). The CI
+ * runner is Ubuntu, so without the `ip` handler the Linux branch would
+ * throw and the scanner's best-effort ARP fallback would silently return
+ * empty MACs. The scanner never spawns real binaries in these tests.
  */
 const fakeExecutor: Executor = {
   async run(cmd: string, args: string[]) {
     if (cmd === 'ping') {
       const ip = args[args.length - 1]!;
       return { stdout: `Reply from ${ip}: bytes=32 time=1ms TTL=64`, stderr: '', code: 0 };
+    }
+    if (cmd === 'ip') {
+      return {
+        stdout: [
+          '10.0.0.1 dev eth0 lladdr b8:27:eb:00:00:01 REACHABLE',
+          '10.0.0.2 dev eth0 lladdr dc:a6:32:00:00:02 STALE',
+        ].join('\n'),
+        stderr: '',
+        code: 0,
+      };
     }
     if (cmd === 'arp') {
       return {
