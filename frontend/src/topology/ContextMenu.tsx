@@ -50,8 +50,10 @@ export function ContextMenu({
   const memberGroups = groups.filter((g) => g.nodeIds.includes(state.nodeId));
 
   // Clamp to the viewport so the menu never overflows the right/bottom edge.
-  const MENU_W = 200;
-  const MENU_H = 340;
+  // MENU_W mirrors the CSS width (min(280px, calc(100vw - 24px))) so the
+  // clamp matches the rendered size on phones too.
+  const MENU_W = 280;
+  const MENU_H = 380;
   const left = Math.max(4, Math.min(state.x, window.innerWidth - MENU_W - 4));
   const top = Math.max(4, Math.min(state.y, window.innerHeight - MENU_H - 4));
 

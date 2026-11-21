@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import { useToast } from '../components/Toast';
 import { DEVICE_TYPES, TYPE_LABELS } from './constants';
 import type { ExportFormat } from './export';
@@ -66,6 +66,16 @@ export function Toolbar({
   const toast = useToast();
   const fileRef = useRef<HTMLInputElement>(null);
 
+  // On phones the filter/layout/export rows collapse behind a «Фильтры» toggle
+  // (CSS shows the button and hides the rows unless `topo-filters-open`).
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const activeFilterCount =
+    (filters.types.length > 0 ? 1 : 0) +
+    (filters.statuses.length > 0 ? 1 : 0) +
+    (filters.subnet ? 1 : 0) +
+    (filters.groupId !== null ? 1 : 0) +
+    (filters.search.trim() ? 1 : 0);
+
   const pickImport = (file: File | undefined) => {
     if (!file) return;
     const reader = new FileReader();
@@ -80,7 +90,7 @@ export function Toolbar({
   };
 
   return (
-    <div className="topo-toolbar">
+    <div className={`topo-toolbar${filtersOpen ? ' topo-filters-open' : ''}`}>
       <div className="topo-toolbar-row">
         <input
           className="topo-search"
@@ -88,26 +98,15 @@ export function Toolbar({
           value={filters.search}
           onChange={(e) => onFilters({ ...filters, search: e.target.value })}
         />
-        <select
-          value={filters.subnet}
-          onChange={(e) => onFilters({ ...filters, subnet: e.target.value })}
-          title="Фильтр по подсети"
+        <button
+          type="button"
+          className="topo-filters-toggle btn ghost"
+          aria-expanded={filtersOpen}
+          aria-controls="topo-filters-panel"
+          onClick={() => setFiltersOpen((o) => !o)}
         >
-          <option value="">Все подсети</option>
-          {subnets.map((s) => (
-            <option key={s} value={s}>{s}</option>
-          ))}
-        </select>
-        <select
-          value={filters.groupId ?? ''}
-          onChange={(e) => onFilters({ ...filters, groupId: e.target.value ? Number(e.target.value) : null })}
-          title="Фильтр по группе"
-        >
-          <option value="">Все группы</option>
-          {groups.map((g) => (
-            <option key={g.id} value={g.id}>{g.name}</option>
-          ))}
-        </select>
+          Фильтры{activeFilterCount > 0 ? ` (${activeFilterCount})` : ''}
+        </button>
         {canWrite && (
           <button
             className="btn ghost small"
@@ -125,54 +124,78 @@ export function Toolbar({
         )}
       </div>
 
-      <div className="topo-toolbar-row topo-filter-row">
-        <span className="topo-filter-label">Тип:</span>
-        {DEVICE_TYPES.map((t) => (
-          <button
-            key={t}
-            className={`topo-chip${filters.types.includes(t) ? ' active' : ''}`}
-            onClick={() => onFilters({ ...filters, types: toggle(filters.types, t) })}
+      <div id="topo-filters-panel" className="topo-toolbar-collapsible">
+        <div className="topo-toolbar-row">
+          <select
+            value={filters.subnet}
+            onChange={(e) => onFilters({ ...filters, subnet: e.target.value })}
+            title="Фильтр по подсети"
           >
-            {TYPE_LABELS[t]}
-          </button>
-        ))}
-        <span className="topo-filter-label" style={{ marginLeft: 8 }}>Статус:</span>
-        {STATUS_OPTIONS.map((s) => (
-          <button
-            key={s.value}
-            className={`topo-chip${filters.statuses.includes(s.value) ? ' active' : ''}`}
-            onClick={() => onFilters({ ...filters, statuses: toggle(filters.statuses, s.value) })}
+            <option value="">Все подсети</option>
+            {subnets.map((s) => (
+              <option key={s} value={s}>{s}</option>
+            ))}
+          </select>
+          <select
+            value={filters.groupId ?? ''}
+            onChange={(e) => onFilters({ ...filters, groupId: e.target.value ? Number(e.target.value) : null })}
+            title="Фильтр по группе"
           >
-            {s.label}
-          </button>
-        ))}
-      </div>
+            <option value="">Все группы</option>
+            {groups.map((g) => (
+              <option key={g.id} value={g.id}>{g.name}</option>
+            ))}
+          </select>
+        </div>
+        <div className="topo-toolbar-row topo-filter-row">
+          <span className="topo-filter-label">Тип:</span>
+          {DEVICE_TYPES.map((t) => (
+            <button
+              key={t}
+              className={`topo-chip${filters.types.includes(t) ? ' active' : ''}`}
+              onClick={() => onFilters({ ...filters, types: toggle(filters.types, t) })}
+            >
+              {TYPE_LABELS[t]}
+            </button>
+          ))}
+          <span className="topo-filter-label" style={{ marginLeft: 8 }}>Статус:</span>
+          {STATUS_OPTIONS.map((s) => (
+            <button
+              key={s.value}
+              className={`topo-chip${filters.statuses.includes(s.value) ? ' active' : ''}`}
+              onClick={() => onFilters({ ...filters, statuses: toggle(filters.statuses, s.value) })}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
 
-      <div className="topo-toolbar-row topo-actions">
-        <span className="topo-filter-label">Раскладка:</span>
-        {(['hierarchical', 'force', 'circular', 'manual'] as const).map((kind) => (
-          <button key={kind} className="btn tiny ghost" disabled={layoutBusy} onClick={() => onLayout(kind)}>
-            {kind === 'hierarchical' ? 'Иерархич.' : kind === 'force' ? 'Силовая' : kind === 'circular' ? 'Круговая' : 'Ручная'}
+        <div className="topo-toolbar-row topo-actions">
+          <span className="topo-filter-label">Раскладка:</span>
+          {(['hierarchical', 'force', 'circular', 'manual'] as const).map((kind) => (
+            <button key={kind} className="btn tiny ghost" disabled={layoutBusy} onClick={() => onLayout(kind)}>
+              {kind === 'hierarchical' ? 'Иерархич.' : kind === 'force' ? 'Силовая' : kind === 'circular' ? 'Круговая' : 'Ручная'}
+            </button>
+          ))}
+          <span className="topo-divider" />
+          <button className="btn tiny ghost" onClick={() => onExport('png')}>PNG</button>
+          <button className="btn tiny ghost" onClick={() => onExport('svg')}>SVG</button>
+          <button className="btn tiny ghost" onClick={() => onExport('json')}>JSON</button>
+          <button className="btn tiny ghost" onClick={() => onExport('graphml')}>GraphML</button>
+          <button className="btn tiny" disabled={importing} onClick={() => fileRef.current?.click()}>
+            {importing ? 'Импорт…' : 'Импорт JSON'}
           </button>
-        ))}
-        <span className="topo-divider" />
-        <button className="btn tiny ghost" onClick={() => onExport('png')}>PNG</button>
-        <button className="btn tiny ghost" onClick={() => onExport('svg')}>SVG</button>
-        <button className="btn tiny ghost" onClick={() => onExport('json')}>JSON</button>
-        <button className="btn tiny ghost" onClick={() => onExport('graphml')}>GraphML</button>
-        <button className="btn tiny" disabled={importing} onClick={() => fileRef.current?.click()}>
-          {importing ? 'Импорт…' : 'Импорт JSON'}
-        </button>
-        <input
-          ref={fileRef}
-          type="file"
-          accept="application/json"
-          style={{ display: 'none' }}
-          onChange={(e) => {
-            pickImport(e.target.files?.[0]);
-            e.target.value = '';
-          }}
-        />
+          <input
+            ref={fileRef}
+            type="file"
+            accept="application/json"
+            style={{ display: 'none' }}
+            onChange={(e) => {
+              pickImport(e.target.files?.[0]);
+              e.target.value = '';
+            }}
+          />
+        </div>
       </div>
     </div>
   );

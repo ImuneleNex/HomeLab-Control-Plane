@@ -40,8 +40,8 @@ export function LineChart({
 
   const last = points[points.length - 1]!.v;
   return (
-    <div>
-      <svg viewBox={`0 0 ${width} ${height}`} className="spark" style={{ width: '100%', height }}>
+    <div style={{ minWidth: 0, maxWidth: '100%' }}>
+      <svg viewBox={`0 0 ${width} ${height}`} className="spark" style={{ width: '100%', height, maxWidth: '100%', display: 'block' }}>
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor={color} stopOpacity="0.35" />

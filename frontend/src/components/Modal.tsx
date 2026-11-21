@@ -29,7 +29,7 @@ export function Modal({
       <div className="modal">
         <h3>{title}</h3>
         <div>{children}</div>
-        {footer && <div className="btn-row" style={{ marginTop: 16, justifyContent: 'flex-end' }}>{footer}</div>}
+        {footer && <div className="modal-footer">{footer}</div>}
       </div>
     </div>
   );

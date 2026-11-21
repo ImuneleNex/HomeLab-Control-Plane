@@ -11,10 +11,12 @@ interface Props {
   label: string;
   onClose: () => void;
   onChanged: () => void;
+  /** Opens the node action menu (touch alternative to right-click). */
+  onMenu?: () => void;
 }
 
 /** Side panel with full node details: device card, interfaces, links, history. */
-export function DetailPanel({ nodeId, label, onClose, onChanged }: Props) {
+export function DetailPanel({ nodeId, label, onClose, onChanged, onMenu }: Props) {
   const toast = useToast();
   const [detail, setDetail] = useState<NodeDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -52,7 +54,13 @@ export function DetailPanel({ nodeId, label, onClose, onChanged }: Props) {
     return (
       <aside className="topo-detail">
         <div className="topo-detail-head">
-          <button className="btn ghost small" onClick={onClose}>✕</button>
+          <span className="topo-detail-title">Ошибка</span>
+          <span className="topo-detail-actions">
+            {onMenu && (
+              <button className="btn ghost small" aria-label="Действия с узлом" onClick={onMenu}>⋯</button>
+            )}
+            <button className="btn ghost small" aria-label="Закрыть" onClick={onClose}>✕</button>
+          </span>
         </div>
         <div className="muted">{error}</div>
       </aside>
@@ -63,7 +71,12 @@ export function DetailPanel({ nodeId, label, onClose, onChanged }: Props) {
       <aside className="topo-detail">
         <div className="topo-detail-head">
           <span className="topo-detail-title">{label}</span>
-          <button className="btn ghost small" onClick={onClose}>✕</button>
+          <span className="topo-detail-actions">
+            {onMenu && (
+              <button className="btn ghost small" aria-label="Действия с узлом" onClick={onMenu}>⋯</button>
+            )}
+            <button className="btn ghost small" aria-label="Закрыть" onClick={onClose}>✕</button>
+          </span>
         </div>
         <Spinner label="Загрузка…" />
       </aside>
@@ -79,7 +92,12 @@ export function DetailPanel({ nodeId, label, onClose, onChanged }: Props) {
         <span className="topo-detail-title">
           {typeIcon(detail.node.nodeType)} {label}
         </span>
-        <button className="btn ghost small" onClick={onClose}>✕</button>
+        <span className="topo-detail-actions">
+          {onMenu && (
+            <button className="btn ghost small" aria-label="Действия с узлом" onClick={onMenu}>⋯</button>
+          )}
+          <button className="btn ghost small" aria-label="Закрыть" onClick={onClose}>✕</button>
+        </span>
       </div>
 
       {d && (

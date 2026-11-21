@@ -163,7 +163,7 @@ function HostDetail({
           <select
             value={metric}
             onChange={(e) => onMetricChange(e.target.value)}
-            style={{ width: 260 }}
+            style={{ width: '100%', maxWidth: 260, minWidth: 140 }}
           >
             {(names?.names ?? []).map((n) => (
               <option key={n} value={n}>{n}</option>

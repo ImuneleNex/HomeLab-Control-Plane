@@ -71,7 +71,7 @@ export function UsersPage() {
                     <select
                       value={u.role}
                       onChange={(e) => void savePatch(u, { role: e.target.value as Role })}
-                      style={{ width: 120 }}
+                      style={{ width: '100%', maxWidth: 120 }}
                     >
                       <option value="admin">admin</option>
                       <option value="operator">operator</option>

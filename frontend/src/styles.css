@@ -20,12 +20,31 @@
 html, body, #root {
   margin: 0;
   height: 100%;
+  min-height: 100vh;
+  min-height: 100dvh;
   background: var(--bg);
   color: var(--text);
   font-family: -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
   font-size: 14px;
   line-height: 1.5;
 }
+
+/* Safety net against horizontal page overflow — the real causes are fixed
+   per-viewport below, this only clips anything that slips through. */
+html, body {
+  overflow-x: clip;
+}
+
+/* Remove the 300ms tap delay on touch and keep zoom gestures working. */
+button, a, select, input, textarea { touch-action: manipulation; }
+
+img, svg, video, canvas { max-width: 100%; }
+
+pre, code { overflow-wrap: anywhere; }
+
+/* Visible keyboard focus on all interactive elements. */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:focus-visible, a:focus-visible { outline-color: var(--accent); }
 
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
@@ -36,7 +55,7 @@ h2 { font-size: 18px; }
 h3 { font-size: 15px; }
 
 /* ---------- layout ---------- */
-.app-shell { display: flex; height: 100vh; }
+.app-shell { display: flex; height: 100vh; height: 100dvh; }
 
 .sidebar {
   width: 220px;
@@ -91,6 +110,9 @@ h3 { font-size: 15px; }
   /* Wide tables scroll inside the card instead of spilling over the
      neighbouring grid cell. */
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
 }
 .card + .card { margin-top: 16px; }
 /* Cards inside a grid are laid out by the grid gap, not by sibling margins. */
@@ -231,6 +253,13 @@ label { display: block; margin: 10px 0 4px; color: var(--text-dim); font-size: 1
   overflow-y: auto;
 }
 .modal h3 { margin-top: 0; }
+.modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+}
 
 .spinner {
   border: 2px solid var(--border);
@@ -272,6 +301,8 @@ label { display: block; margin: 10px 0 4px; color: var(--text-dim); font-size: 1
   padding: 8px 0 12px;
 }
 .topo-toolbar-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+/* The «Фильтры» toggle only appears on phones (≤640). */
+.topo-filters-toggle { display: none; }
 .topo-search {
   width: 220px;
   background: var(--bg-elev);
@@ -349,8 +380,9 @@ label { display: block; margin: 10px 0 4px; color: var(--text-dim); font-size: 1
   z-index: 60;
   box-shadow: -6px 0 24px rgba(0, 0, 0, 0.35);
 }
-.topo-detail-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
-.topo-detail-title { font-size: 14px; font-weight: 700; }
+.topo-detail-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.topo-detail-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.topo-detail-title { font-size: 14px; font-weight: 700; min-width: 0; overflow-wrap: anywhere; }
 .kv { display: grid; grid-template-columns: 120px 1fr; gap: 4px 8px; font-size: 13px; }
 .kv span:nth-child(odd) { color: var(--text-dim); }
 .kv span:nth-child(even) { text-align: right; }
@@ -370,6 +402,7 @@ label { display: block; margin: 10px 0 4px; color: var(--text-dim); font-size: 1
   border-radius: 8px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
   min-width: 190px;
+  width: min(280px, calc(100vw - 24px));
   padding: 6px;
 }
 .topo-context-title { font-weight: 700; font-size: 12px; padding: 4px 8px; color: var(--text); }
@@ -384,6 +417,7 @@ label { display: block; margin: 10px 0 4px; color: var(--text-dim); font-size: 1
   font-size: 13px;
   border-radius: 5px;
   cursor: pointer;
+  min-height: 44px;
 }
 .topo-context-item:hover { background: var(--accent-2); color: #fff; }
 .topo-context-item.danger:hover { background: var(--red); }
@@ -448,3 +482,236 @@ label { display: block; margin: 10px 0 4px; color: var(--text-dim); font-size: 1
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* ============================================================
+   Responsive layout (≤1024: mobile drawer, ≥1025: current desktop)
+   ============================================================ */
+
+/* Mobile top bar with hamburger — hidden on desktop. */
+.mobile-bar { display: none; }
+
+@media (max-width: 1024px) {
+  .app-shell { flex-direction: column; }
+
+  .mobile-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    padding-top: calc(8px + env(safe-area-inset-top));
+    background: var(--bg-elev);
+    border-bottom: 1px solid var(--border);
+    z-index: 120;
+    flex-shrink: 0;
+  }
+  .mobile-bar .hamburger {
+    flex-shrink: 0;
+    width: 44px;
+    height: 44px;
+    font-size: 18px;
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 0;
+  }
+  .mobile-brand {
+    flex: 1;
+    min-width: 0;
+    font-weight: 700;
+    font-size: 15px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Sidebar becomes a fixed drawer that slides in from the left. */
+  .sidebar {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: min(82vw, 300px);
+    height: 100dvh;
+    z-index: 200;
+    transform: translateX(-100%);
+    transition: transform 0.25s ease, visibility 0.25s;
+    visibility: hidden;
+    padding-top: env(safe-area-inset-top);
+  }
+  .app-shell.open .sidebar { transform: none; visibility: visible; }
+
+  .sidebar-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    z-index: 150;
+  }
+
+  /* Bigger touch targets inside the drawer. */
+  .sidebar nav a { padding: 12px 14px; font-size: 15px; border-radius: 8px; }
+  .sidebar-foot button { min-height: 44px; }
+
+  .main {
+    padding: 12px;
+    padding-left: max(12px, env(safe-area-inset-left));
+    padding-right: max(12px, env(safe-area-inset-right));
+  }
+}
+
+/* ============================================================
+   Phone (≤640px)
+   ============================================================ */
+@media (max-width: 640px) {
+  h1 { font-size: 20px; }
+  h2 { font-size: 16px; }
+
+  /* Grids collapse to stacked cards; stats stay in 2 columns. */
+  .grid.cols-2 { grid-template-columns: 1fr; }
+  .grid.cols-3 { grid-template-columns: 1fr; }
+  .grid.cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+  .card { padding: 12px; }
+
+  /* Tables: keep full content width, scroll inside the card, keep the first
+     column (name/IP) pinned while scrolling. */
+  table { min-width: max-content; }
+  th, td { white-space: nowrap; }
+  th:first-child, td:first-child {
+    position: sticky;
+    left: 0;
+    background: var(--bg-elev);
+    z-index: 1;
+  }
+  tbody tr:hover td:first-child { background: var(--bg-elev-2); }
+
+  /* Buttons — comfortable touch targets; keep small/tiny compact for tables. */
+  button, .btn { min-height: 44px; padding: 10px 14px; font-size: 14px; }
+  .btn.small, .btn.tiny { min-height: 32px; padding: 4px 10px; font-size: 13px; }
+
+  /* Inputs at 16px prevent iOS auto-zoom on focus. */
+  input, select, textarea { font-size: 16px; }
+  .form-row { flex-direction: column; gap: 8px; }
+
+  /* Toasts span the bottom edge, clear of the safe area. */
+  .toast-stack {
+    left: 12px;
+    right: 12px;
+    bottom: calc(12px + env(safe-area-inset-bottom));
+  }
+  .toast { min-width: 0; max-width: none; width: 100%; }
+
+  /* Modals open full-screen with a pinned footer. */
+  .modal-backdrop { padding: 0; }
+  .modal {
+    width: 100%;
+    max-width: 100%;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    padding: 16px;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    display: flex;
+    flex-direction: column;
+    overflow-y: hidden;
+  }
+  .modal > div:first-of-type {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    min-height: 0;
+    -webkit-overflow-scrolling: touch;
+  }
+  .modal-footer {
+    flex-shrink: 0;
+    padding-top: 12px;
+    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+    background: var(--bg-elev);
+  }
+  .modal-footer > * { flex: 1 1 auto; }
+
+  .login-wrap { min-height: 100vh; min-height: 100dvh; padding: 16px; }
+  .login-card { width: min(360px, calc(100vw - 32px)); }
+}
+
+/* ============================================================
+   Topology — phone
+   ============================================================ */
+@media (max-width: 640px) {
+  /* The map fills the viewport minus the mobile bar + title + toolbar. */
+  .topology-wrap {
+    height: calc(100dvh - 132px);
+    min-height: 60dvh;
+  }
+
+  /* MiniMap is hidden on phones; Controls get bigger buttons. */
+  .react-flow__minimap { display: none; }
+  .react-flow__controls-button { width: 44px; height: 44px; }
+
+  /* Detail panel becomes a bottom sheet. */
+  .topo-detail {
+    top: auto;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    width: 100%;
+    max-height: 75dvh;
+    height: auto;
+    border-left: none;
+    border-top: 1px solid var(--border);
+    border-radius: 16px 16px 0 0;
+    padding-bottom: calc(12px + env(safe-area-inset-bottom));
+    box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.45);
+  }
+  /* Close / «⋯» buttons in the sheet head are 44×44 touch targets. */
+  .topo-detail-head .btn { width: 44px; height: 44px; padding: 0; }
+
+  /* Toolbar: filters/actions collapse behind a «Фильтры» toggle. */
+  .topo-toolbar-row { flex-wrap: wrap; row-gap: 6px; }
+  .topo-search { width: 100%; font-size: 16px; min-height: 44px; }
+  .topo-toolbar select { min-height: 44px; }
+  .topo-chip { min-height: 36px; padding: 6px 12px; }
+  .topo-filters-toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+  .topo-toolbar-collapsible { display: none; }
+  .topo-toolbar.topo-filters-open .topo-toolbar-collapsible { display: block; }
+
+  /* Discovery overlay stays clear of the top bar and wraps its text. */
+  .topo-discover {
+    left: 12px;
+    right: 12px;
+    transform: none;
+    top: calc(8px + env(safe-area-inset-top));
+    width: auto;
+  }
+
+  /* Group legend: one scrollable line instead of stacked panels. */
+  .react-flow__panel.bottom-left {
+    max-width: calc(100% - 24px);
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+  .topo-group-legend { white-space: nowrap; }
+}
+
+/* ============================================================
+   Tablet (641–1024px)
+   ============================================================ */
+@media (min-width: 641px) and (max-width: 1024px) {
+  .topology-wrap {
+    height: calc(100dvh - 190px);
+    min-height: 60dvh;
+  }
+  .topo-detail { width: 320px; }
+}
+
+/* ============================================================
+   Very narrow phones (≤380px): stats stack to one column.
+   ============================================================ */
+@media (max-width: 380px) {
+  .grid.cols-4 { grid-template-columns: 1fr; }
+}

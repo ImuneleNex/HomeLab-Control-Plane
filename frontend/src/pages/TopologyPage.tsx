@@ -195,7 +195,9 @@ function TopologyInner() {
     if (fittedKey.current === key) return;
     fittedKey.current = key;
     window.requestAnimationFrame(() => {
-      void fitView({ padding: 0.2, maxZoom: 1, duration: 400 });
+      // Tighter padding on phones so nodes stay inside the visible map.
+      const compact = window.matchMedia('(max-width: 640px)').matches;
+      void fitView({ padding: compact ? 0.1 : 0.2, maxZoom: 1, duration: 400 });
     });
   }, [data, nodesInitialized, fitView]);
 
@@ -286,6 +288,26 @@ function TopologyInner() {
       setDetailId(null);
     },
     [],
+  );
+
+  // Touch alternative to right-click: the «⋯» button in the detail panel opens
+  // the same context menu, centred so it never lands off-screen on phones.
+  const openNodeMenu = useCallback(
+    (nodeId: number) => {
+      const node = nodes.find((n) => Number(n.id.replace('n-', '')) === nodeId);
+      if (!node) return;
+      const d = node.data as TopologyFlowNode['data'];
+      setDetailId(null);
+      setContext({
+        x: Math.round(window.innerWidth / 2),
+        y: Math.round(window.innerHeight / 2),
+        nodeId: d.nodeId,
+        label: d.label,
+        nodeType: d.nodeType,
+        isManual: d.isManual !== false,
+      });
+    },
+    [nodes],
   );
 
   const renameNode = useCallback(
@@ -647,6 +669,7 @@ function TopologyInner() {
           label={nodes.find((n) => Number(n.id.replace('n-', '')) === detailId)?.data.label ?? 'Узел'}
           onClose={() => setDetailId(null)}
           onChanged={() => void run().catch(() => {})}
+          onMenu={canWrite ? () => openNodeMenu(detailId) : undefined}
         />
       )}
 
