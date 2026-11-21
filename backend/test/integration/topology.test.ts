@@ -45,23 +45,33 @@ describe('topology API', () => {
     expect(body.subnets.some((s) => s.subnet === '192.168.1.0/24')).toBe(true);
   });
 
-  it('returns node detail with metrics for a device-backed node', async () => {
+  it('returns node detail with metrics for a device-backed node (P1-1)', async () => {
+    // The device and the managed host are intentionally DIFFERENT ids — the
+    // metrics must be resolved via managed_hosts.address == devices.ip, not
+    // via id equality (that was the original bug).
     const devId = await createDevice('192.168.2.1', 'metric-host', 'server');
+    const otherDevId = await createDevice('192.168.2.2', 'no-metrics-host', 'server');
     const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number; deviceId: number | null }> };
     const node = nodes.find((n) => n.deviceId === devId)!;
+    const otherNode = nodes.find((n) => n.deviceId === otherDevId)!;
     expect(node).toBeDefined();
+    expect(otherNode).toBeDefined();
 
-    // Insert a canonical metric sample so the detail endpoint exercises the
-    // metrics query path (regression: bind-param count mismatch in SQLite).
     const now = new Date().toISOString();
+    const host = await t.db.queryOne<{ id: number }>(
+      `INSERT INTO managed_hosts (name, address, created_at, updated_at) VALUES (?, ?, ?, ?) RETURNING id`,
+      ['metric-host-agent', '192.168.2.1', now, now],
+    );
+    const hostId = host!.id;
+    expect(hostId).not.toBe(devId);
     await t.db.execute(
       `INSERT INTO metrics (host_id, name, value, unit, collected_at) VALUES (?, ?, ?, ?, ?)`,
-      [devId, 'cpu.usage_percent', 42.5, '%', now],
+      [hostId, 'cpu.usage_percent', 42.5, '%', now],
     );
     await t.db.execute(
       `INSERT INTO metrics (host_id, name, value, unit, collected_at) VALUES (?, ?, ?, ?, ?)`,
-      [devId, 'mem.usage_percent', 61.2, '%', now],
+      [hostId, 'mem.usage_percent', 61.2, '%', now],
     );
 
     const res = await t.app.inject({
@@ -78,6 +88,15 @@ describe('topology API', () => {
     expect(body.metrics).not.toBeNull();
     expect(body.metrics!.cpu).toBe(42.5);
     expect(body.metrics!.memUsagePercent).toBe(61.2);
+
+    // A different device on the same subnet must NOT receive these metrics.
+    const other = await t.app.inject({
+      method: 'GET',
+      url: `/api/topology/nodes/${otherNode.id}`,
+      headers: headers(),
+    });
+    const otherBody = JSON.parse(other.body) as { metrics: unknown };
+    expect(otherBody.metrics).toBeNull();
   });
 
   it('creates a manual node with custom type', async () => {
@@ -259,6 +278,193 @@ describe('topology API', () => {
     expect(res.statusCode).toBe(400);
   });
 
+  it('rejects duplicate edges with 409 (P2-5)', async () => {
+    const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number }> };
+    const a = nodes[0]!.id;
+    const b = nodes[1]!.id;
+    const first = await t.app.inject({
+      method: 'POST',
+      url: '/api/topology/edges',
+      headers: headers(),
+      payload: { sourceNodeId: a, targetNodeId: b },
+    });
+    expect(first.statusCode).toBe(201);
+    const dup = await t.app.inject({
+      method: 'POST',
+      url: '/api/topology/edges',
+      headers: headers(),
+      payload: { sourceNodeId: a, targetNodeId: b },
+    });
+    expect(dup.statusCode).toBe(409);
+    // Reversed direction is also a duplicate.
+    const rev = await t.app.inject({
+      method: 'POST',
+      url: '/api/topology/edges',
+      headers: headers(),
+      payload: { sourceNodeId: b, targetNodeId: a },
+    });
+    expect(rev.statusCode).toBe(409);
+    const rows = await t.db.query<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM topology_edges WHERE source_node_id = ? AND target_node_id = ?`,
+      [a, b],
+    );
+    expect(Number(rows[0]?.c)).toBe(1);
+  });
+
+  it('assigning the same group twice is idempotent (P0-4)', async () => {
+    const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number }> };
+    const created = await t.app.inject({
+      method: 'POST',
+      url: '/api/topology/groups',
+      headers: headers(),
+      payload: { name: 'Идемпотентность' },
+    });
+    const group = (JSON.parse(created.body) as { group: { id: number } }).group;
+    const node = nodes[0]!.id;
+    const first = await t.app.inject({
+      method: 'POST',
+      url: `/api/topology/nodes/${node}/groups/${group.id}`,
+      headers: headers(),
+    });
+    expect(first.statusCode).toBe(200);
+    const second = await t.app.inject({
+      method: 'POST',
+      url: `/api/topology/nodes/${node}/groups/${group.id}`,
+      headers: headers(),
+    });
+    expect(second.statusCode).toBe(200);
+    const rows = await t.db.query<{ c: number }>(
+      'SELECT COUNT(*) AS c FROM topology_node_groups WHERE node_id = ? AND group_id = ?',
+      [node, group.id],
+    );
+    expect(Number(rows[0]?.c)).toBe(1);
+  });
+
+  it('fills devices.subnet on create (P1-2)', async () => {
+    const devId = await createDevice('10.20.30.40', 'subnet-host', 'server');
+    const dev = await t.app.inject({
+      method: 'GET',
+      url: `/api/devices/${devId}`,
+      headers: headers(),
+    });
+    const body = JSON.parse(dev.body) as { device: { subnet: string } };
+    expect(body.device.subnet).toBe('10.20.30.0/24');
+  });
+
+  it('hides device-backed nodes instead of resurrecting them (P2-2)', async () => {
+    const devId = await createDevice('10.9.9.9', 'hide-me', 'server');
+    await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number; deviceId: number | null }> };
+    const node = nodes.find((n) => n.deviceId === devId)!;
+    expect(node).toBeDefined();
+
+    const del = await t.app.inject({
+      method: 'DELETE',
+      url: `/api/topology/nodes/${node.id}`,
+      headers: headers(),
+    });
+    const delBody = JSON.parse(del.body) as { hidden: boolean };
+    expect(delBody.hidden).toBe(true);
+
+    // The node must not come back after a sync (GET /api/topology re-syncs).
+    const after = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const afterBody = JSON.parse(after.body) as { nodes: Array<{ deviceId: number | null }> };
+    expect(afterBody.nodes.some((n) => n.deviceId === devId)).toBe(false);
+
+    // ...but it is listed as hidden and can be unhidden.
+    const hidden = await t.app.inject({
+      method: 'GET',
+      url: '/api/topology/nodes/hidden',
+      headers: headers(),
+    });
+    const hiddenBody = JSON.parse(hidden.body) as { nodes: Array<{ deviceId: number | null }> };
+    expect(hiddenBody.nodes.some((n) => n.deviceId === devId)).toBe(true);
+
+    const unhide = await t.app.inject({
+      method: 'POST',
+      url: `/api/topology/nodes/${node.id}/unhide`,
+      headers: headers(),
+    });
+    expect(unhide.statusCode).toBe(200);
+
+    const visible = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const visibleBody = JSON.parse(visible.body) as { nodes: Array<{ deviceId: number | null }> };
+    expect(visibleBody.nodes.some((n) => n.deviceId === devId)).toBe(true);
+  });
+
+  it('round-trips an exported topology through the import endpoint (P1-4)', async () => {
+    // Export-shaped bundle with non-sequential ids (1, 2, 7) and edges 7→1, 1→2.
+    const res = await t.app.inject({
+      method: 'POST',
+      url: '/api/topology/import',
+      headers: headers(),
+      payload: {
+        nodes: [
+          { id: 1, label: 'core', nodeType: 'router', x: 0, y: 0, color: '#f00' },
+          { id: 2, label: 'nas', nodeType: 'nas', x: 100, y: 0, color: '' },
+          { id: 7, label: 'ap', nodeType: 'ap', x: 200, y: 50, color: '' },
+        ],
+        edges: [
+          { sourceNodeId: 7, targetNodeId: 1, linkType: 'physical' },
+          { sourceNodeId: 1, targetNodeId: 2, linkType: 'logical' },
+        ],
+        groups: [{ name: 'Ядро', nodeIds: [1, 7] }],
+      },
+    });
+    expect(res.statusCode).toBe(201);
+    const body = JSON.parse(res.body) as { nodes: number; edges: number; groups: number };
+    expect(body.nodes).toBe(3);
+    expect(body.edges).toBe(2);
+    expect(body.groups).toBe(1);
+
+    const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const snapshot = JSON.parse(snap.body) as {
+      nodes: Array<{ id: number; label: string; nodeType: string }>;
+      edges: Array<{ sourceNodeId: number; targetNodeId: number; linkType: string }>;
+      groups: Array<{ name: string; nodeIds: number[] }>;
+    };
+    const labels = new Map(snapshot.nodes.map((n) => [n.label, n.id]));
+    expect(labels.has('core')).toBe(true);
+    expect(labels.has('nas')).toBe(true);
+    expect(labels.has('ap')).toBe(true);
+    const core = labels.get('core')!;
+    const nas = labels.get('nas')!;
+    const ap = labels.get('ap')!;
+    // Edges must connect the same labels as the source (isomorphism).
+    const edgePairs = snapshot.edges.map((e) =>
+      [snapshot.nodes.find((n) => n.id === e.sourceNodeId)?.label, snapshot.nodes.find((n) => n.id === e.targetNodeId)?.label]
+        .sort()
+        .join('|'),
+    );
+    expect(edgePairs).toContain(['ap', 'core'].sort().join('|'));
+    expect(edgePairs).toContain(['core', 'nas'].sort().join('|'));
+    // Group maps to the imported node ids, not the original ones.
+    const group = snapshot.groups.find((g) => g.name === 'Ядро')!;
+    expect(group.nodeIds).toContain(core);
+    expect(group.nodeIds).toContain(ap);
+    expect(group.nodeIds).not.toContain(nas);
+  });
+
+  it('rejects an import whose edges reference unknown nodes without creating rows', async () => {
+    const before = await t.db.query<{ c: number }>('SELECT COUNT(*) AS c FROM topology_nodes');
+    const res = await t.app.inject({
+      method: 'POST',
+      url: '/api/topology/import',
+      headers: headers(),
+      payload: {
+        nodes: [{ id: 1, label: 'only-node' }],
+        edges: [{ sourceNodeId: 1, targetNodeId: 999 }], // unknown target
+        groups: [],
+      },
+    });
+    expect(res.statusCode).toBe(400);
+    const after = await t.db.query<{ c: number }>('SELECT COUNT(*) AS c FROM topology_nodes');
+    expect(Number(after[0]?.c)).toBe(Number(before[0]?.c));
+  });
+
   it('removes orphaned nodes when devices are deleted', async () => {
     const devId = await createDevice('10.0.0.5', 'temp-host', 'server');
     await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
@@ -270,6 +476,119 @@ describe('topology API', () => {
     const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     const body = JSON.parse(snap.body) as { nodes: Array<{ deviceId: number | null }> };
     expect(body.nodes.some((n) => n.deviceId === devId)).toBe(false);
+  });
+
+  it('smoke-tests link discovery end-to-end with a fake SNMP layer', async () => {
+    const { setSnmpSessionFactory, resetSnmpSessionFactory } = await import('../../src/discovery/links.js');
+    const devA = await createDevice('192.168.50.1', 'sw-01', 'switch');
+    await createDevice('192.168.50.2', 'nas-01', 'nas');
+    // Give the switch a MAC so FDB/LLDP matching works by address too.
+    await t.db.execute('UPDATE devices SET mac = ? WHERE id = ?', ['aa:bb:cc:dd:ee:01', devA]);
+
+    // Scripted fake SNMP: device A exposes one LLDP neighbor (B) and an
+    // interface table with eth0 @ 1000 Mbps.
+    const OID_LOCAL_PORT = '1.0.8802.1.1.2.1.3.7.1.3';
+    const OID_LOCAL_DESCR = '1.0.8802.1.1.2.1.3.7.1.4';
+    const OID_REM_CHASSIS = '1.0.8802.1.1.2.1.4.1.1.5';
+    const OID_REM_PORT = '1.0.8802.1.1.2.1.4.1.1.7';
+    const OID_REM_SYSNAME = '1.0.8802.1.1.2.1.4.1.1.9';
+    const OID_REM_MANADDR = '1.0.8802.1.1.2.1.4.2.1.4';
+    const OID_IF_NAME = '1.3.6.1.2.1.31.1.1.1.1';
+    const OID_IF_HIGH_SPEED = '1.3.6.1.2.1.31.1.1.1.15';
+    const OID_IF_TYPE = '1.3.6.1.2.1.2.2.1.3';
+    const OID_IF_OPER = '1.3.6.1.2.1.2.2.1.8';
+
+    setSnmpSessionFactory(async (ip: string) => {
+      const session = {
+        get(_oids: string[], cb: (err: unknown, vars?: Array<{ value: unknown }>) => void): void {
+          cb(null, [{ value: '' }]);
+        },
+        walk(
+          oid: string,
+          _max: number,
+          feed: (vbs: Array<{ oid: string; value: unknown }>) => void,
+          done: (err: unknown) => void,
+        ): void {
+          if (ip === '192.168.50.1') {
+            if (oid.startsWith(OID_LOCAL_PORT)) feed([{ oid: `${OID_LOCAL_PORT}.1`, value: 'eth0' }]);
+            if (oid.startsWith(OID_LOCAL_DESCR)) feed([{ oid: `${OID_LOCAL_DESCR}.1`, value: 'Ethernet0' }]);
+            if (oid.startsWith(OID_REM_CHASSIS)) feed([{ oid: `${OID_REM_CHASSIS}.0.1.1`, value: 'aa:bb:cc:dd:ee:02' }]);
+            if (oid.startsWith(OID_REM_PORT)) feed([{ oid: `${OID_REM_PORT}.0.1.1`, value: 'port1' }]);
+            if (oid.startsWith(OID_REM_SYSNAME)) feed([{ oid: `${OID_REM_SYSNAME}.0.1.1`, value: 'nas-01' }]);
+            if (oid.startsWith(OID_REM_MANADDR)) {
+              feed([{ oid: `${OID_REM_MANADDR}.0.1.1.1.192.168.50.2`, value: '' }]);
+            }
+            if (oid.startsWith(OID_IF_NAME)) feed([{ oid: `${OID_IF_NAME}.1`, value: 'eth0' }]);
+            if (oid.startsWith(OID_IF_HIGH_SPEED)) feed([{ oid: `${OID_IF_HIGH_SPEED}.1`, value: '1000' }]);
+            if (oid.startsWith(OID_IF_TYPE)) feed([{ oid: `${OID_IF_TYPE}.1`, value: '6' }]);
+            if (oid.startsWith(OID_IF_OPER)) feed([{ oid: `${OID_IF_OPER}.1`, value: '1' }]);
+          }
+          done(null);
+        },
+        close(): void {},
+      };
+      return { session: session as never, close: () => {} };
+    });
+
+    const previous = process.env.SNMP_COMMUNITY;
+    process.env.SNMP_COMMUNITY = 'public';
+    try {
+      const res = await t.app.inject({
+        method: 'POST',
+        url: '/api/topology/discover-links',
+        headers: headers(),
+      });
+      expect(res.statusCode).toBe(202);
+      const { jobId } = JSON.parse(res.body) as { jobId: string };
+      expect(jobId).toBeTruthy();
+
+      // Poll the job registry until the background discovery finishes.
+      let status = 'running';
+      let created = 0;
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        const job = await t.app.inject({
+          method: 'GET',
+          url: `/api/topology/discover-links/${jobId}`,
+          headers: headers(),
+        });
+        const body = JSON.parse(job.body) as { status: string; created: number; lldp: number; error: string | null };
+        status = body.status;
+        created = body.created;
+        if (status !== 'running') break;
+      }
+      expect(status).toBe('done');
+      expect(created).toBeGreaterThanOrEqual(1);
+
+      // The discovered edge must exist with a non-null speed (P2-6).
+      const edges = await t.db.query<{ source_interface: string; speed_mbps: number | null }>(
+        `SELECT source_interface, speed_mbps FROM topology_edges WHERE kind IN ('lldp','snmp')`,
+      );
+      expect(edges.length).toBeGreaterThanOrEqual(1);
+      // matchLldpLinks prefers localPortDescr over localPortId.
+      expect(edges[0]!.source_interface).toBe('Ethernet0');
+      expect(edges[0]!.speed_mbps).toBe(1000);
+
+      // Interfaces were persisted for the switch node (P2-6) with speed.
+      const ifaces = await t.db.query<{ name: string; speed_mbps: number | null }>(
+        'SELECT name, speed_mbps FROM topology_interfaces WHERE name = ? AND speed_mbps = ?',
+        ['eth0', 1000],
+      );
+      expect(ifaces.length).toBeGreaterThanOrEqual(1);
+
+      // A second POST while running (or immediately after) is rejected with
+      // 409 discovery_in_progress only while running — here we just ensure the
+      // job endpoint 404s for unknown ids.
+      const missing = await t.app.inject({
+        method: 'GET',
+        url: '/api/topology/discover-links/nope',
+        headers: headers(),
+      });
+      expect(missing.statusCode).toBe(404);
+    } finally {
+      process.env.SNMP_COMMUNITY = previous;
+      resetSnmpSessionFactory();
+    }
   });
 
   it('enforces RBAC: viewer cannot write topology', async () => {

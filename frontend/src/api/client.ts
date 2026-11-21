@@ -2,10 +2,10 @@ import type {
   Alert, AlertRule, AuditEntry, AuthResult, Automation, AutomationRun, Capabilities,
   ContainerStats, Device, DeviceStats, DiscoveryCapabilities, DiscoveryRun, DiskRecord,
   DockerContainer, DockerHost, DockerImage, DockerInfo, DockerNetwork, DockerVolume,
-  DomainEvent, FilesystemRecord, HostOverview, ManagedHost, MetricPoint, MetricSample,
-  NodeDetail, NotificationChannel, StorageSummaryHost, SystemCapabilities, SystemInfo,
-  SystemStatus, TopologyEdge, TopologyGroup, TopologyInterface, TopologyNode,
-  TopologySnapshot, User, ErrorBody,
+  DiscoverJob, DiscoverStart, DomainEvent, FilesystemRecord, HostOverview, ImportResult,
+  ManagedHost, MetricPoint, MetricSample, NodeDetail, NotificationChannel,
+  StorageSummaryHost, SystemCapabilities, SystemInfo, SystemStatus, TopologyEdge,
+  TopologyGroup, TopologyInterface, TopologyNode, TopologySnapshot, User, ErrorBody,
 } from './types';
 
 // ---------- token storage ----------
@@ -200,9 +200,24 @@ export const api = {
   unassignNodeFromGroup: (nodeId: number, groupId: number) =>
     request<{ ok: boolean }>(`/api/topology/nodes/${nodeId}/groups/${groupId}`, { method: 'DELETE' }),
 
-  // topology: discovery
+  // topology: import (batch, transactional)
+  importTopology: (payload: {
+    nodes: Array<{ id: number; label: string; nodeType?: string; x?: number; y?: number; color?: string }>;
+    edges: Array<{ sourceNodeId: number; targetNodeId: number; label?: string; linkType?: 'physical' | 'logical'; speedMbps?: number | null; confidence?: number }>;
+    groups: Array<{ name: string; description?: string; color?: string; nodeIds?: number[] }>;
+  }) => request<ImportResult>('/api/topology/import', { method: 'POST', body: payload }),
+
+  // topology: discovery (job registry)
   discoverLinks: () =>
-    request<{ status: string; message: string }>('/api/topology/discover-links', { method: 'POST' }),
+    request<DiscoverStart>('/api/topology/discover-links', { method: 'POST' }),
+  discoverJob: (jobId: string) =>
+    request<DiscoverJob>(`/api/topology/discover-links/${jobId}`),
+
+  // topology: hidden (device-backed) nodes
+  hiddenNodes: () =>
+    request<{ nodes: TopologyNode[] }>('/api/topology/nodes/hidden'),
+  unhideNode: (id: number) =>
+    request<{ ok: boolean }>(`/api/topology/nodes/${id}/unhide`, { method: 'POST' }),
 
   // docker
   dockerHosts: () => request<{ hosts: DockerHost[] }>('/api/docker/hosts'),

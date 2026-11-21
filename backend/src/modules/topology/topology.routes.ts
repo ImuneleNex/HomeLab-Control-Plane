@@ -1,9 +1,75 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { TopologyService } from './topology.service.js';
+import { EdgeConflictError, TopologyService } from './topology.service.js';
 import { auditRequest } from '../../plugins/auth.js';
 import { getConfig } from '../../config.js';
 import { logger } from '../../logger.js';
+import { nowIso } from '../../db/index.js';
+
+interface DiscoverJob {
+  id: string;
+  status: 'running' | 'done' | 'error';
+  startedAt: string;
+  finishedAt: string | null;
+  lldp: number;
+  mac: number;
+  created: number;
+  error: string | null;
+}
+
+/** In-memory discovery job registry (P2-3). Jobs expire after 10 minutes. */
+const JOBS = new Map<string, DiscoverJob>();
+const JOB_TTL_MS = 10 * 60 * 1000;
+
+function pruneJobs(): void {
+  const cutoff = Date.now() - JOB_TTL_MS;
+  for (const [id, job] of JOBS) {
+    const finished = job.finishedAt ? new Date(job.finishedAt).getTime() : 0;
+    if (finished > 0 && finished < cutoff) JOBS.delete(id);
+  }
+}
+
+const importSchema = z.object({
+  nodes: z
+    .array(
+      z.object({
+        id: z.coerce.number().int(),
+        label: z.string().min(1).max(128),
+        nodeType: z.string().max(32).optional(),
+        x: z.coerce.number().min(-10000).max(10000).optional(),
+        y: z.coerce.number().min(-10000).max(10000).optional(),
+        color: z.string().max(16).optional(),
+      }),
+    )
+    .min(1)
+    .max(5000),
+  edges: z
+    .array(
+      z.object({
+        sourceNodeId: z.coerce.number().int(),
+        targetNodeId: z.coerce.number().int(),
+        label: z.string().max(64).optional(),
+        linkType: z.enum(['physical', 'logical']).optional(),
+        speedMbps: z.coerce.number().int().min(0).max(1_000_000).nullable().optional(),
+        confidence: z.coerce.number().min(0).max(1).optional(),
+      }),
+    )
+    .max(5000)
+    .optional()
+    .default([]),
+  groups: z
+    .array(
+      z.object({
+        name: z.string().min(1).max(64),
+        description: z.string().max(255).optional(),
+        color: z.string().max(16).optional(),
+        nodeIds: z.array(z.coerce.number().int()).max(5000).optional(),
+      }),
+    )
+    .max(500)
+    .optional()
+    .default([]),
+});
 
 const nodeSchema = z.object({
   deviceId: z.coerce.number().int().nullable().optional(),
@@ -118,8 +184,21 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
 
   app.delete('/api/topology/nodes/:id', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
     const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
-    await topology.deleteNode(params.id);
+    const result = await topology.deleteNode(params.id);
     await auditRequest(app, request, 'topology.node.delete', 'topology', params.id);
+    return reply.send({ ok: true, deleted: result.deleted, hidden: result.hidden });
+  });
+
+  // Hidden (device-backed) nodes — unhide + list (P2-2).
+  app.get('/api/topology/nodes/hidden', { preHandler: app.requirePerm('topology:read') }, async (request, reply) => {
+    return reply.send({ nodes: await topology.listHiddenNodes() });
+  });
+
+  app.post('/api/topology/nodes/:id/unhide', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
+    const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
+    const ok = await topology.unhideNode(params.id);
+    if (!ok) return reply.code(404).send({ error: 'node not found' });
+    await auditRequest(app, request, 'topology.node.unhide', 'topology', params.id);
     return reply.send({ ok: true });
   });
 
@@ -130,9 +209,20 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     if (body.sourceNodeId === body.targetNodeId) {
       return reply.code(400).send({ error: 'cannot connect a node to itself' });
     }
-    const edge = await topology.createEdge(body);
-    await auditRequest(app, request, 'topology.edge.create', 'topology', edge.id);
-    return reply.code(201).send({ edge });
+    try {
+      const edge = await topology.createEdge(body);
+      await auditRequest(app, request, 'topology.edge.create', 'topology', edge.id);
+      return reply.code(201).send({ edge });
+    } catch (err) {
+      if (err instanceof EdgeConflictError) {
+        return reply.code(409).send({
+          error: err.code,
+          message: err.message,
+          edge: err.existing,
+        });
+      }
+      throw err;
+    }
   });
 
   app.put('/api/topology/edges/:id', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
@@ -250,7 +340,29 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     },
   );
 
-  // ---------- discovery ----------
+  // ---------- import (P1-4 / P3-3) ----------
+
+  app.post('/api/topology/import', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
+    const body = importSchema.parse(request.body);
+    let result: Awaited<ReturnType<typeof topology.importTopology>>;
+    try {
+      result = await topology.importTopology(body);
+    } catch (err) {
+      if (err instanceof Error) {
+        return reply.code(400).send({ error: 'invalid_topology', message: err.message });
+      }
+      throw err;
+    }
+    await auditRequest(app, request, 'topology.import', 'topology', undefined, {
+      nodes: result.nodes,
+      edges: result.edges,
+      groups: result.groups,
+    });
+    await topology.syncFromDevices();
+    return reply.code(201).send({ ok: true, ...result });
+  });
+
+  // ---------- discovery (P2-3: job registry) ----------
 
   app.post('/api/topology/discover-links', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
     const cfg = getConfig();
@@ -261,18 +373,69 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
         message: 'SNMP не настроен (переменная окружения SNMP_COMMUNITY) — обнаружение связей недоступно',
       });
     }
+    pruneJobs();
+    // One discovery at a time: refuse to start a second while one is running.
+    for (const job of JOBS.values()) {
+      if (job.status === 'running') {
+        return reply.code(409).send({
+          error: 'discovery_in_progress',
+          message: 'Обнаружение связей уже выполняется',
+          jobId: job.id,
+        });
+      }
+    }
+    const jobId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    const job: DiscoverJob = {
+      id: jobId,
+      status: 'running',
+      startedAt: nowIso(),
+      finishedAt: null,
+      lldp: 0,
+      mac: 0,
+      created: 0,
+      error: null,
+    };
+    JOBS.set(jobId, job);
     void (async () => {
       try {
         const result = await topology.discoverLinks({
           ...snmp,
           timeoutMs: cfg.DISCOVERY_PING_TIMEOUT_MS + 2500,
         });
+        job.status = 'done';
+        job.finishedAt = nowIso();
+        job.lldp = result.candidates.filter((c) => c.kind === 'lldp').length;
+        job.mac = result.candidates.filter((c) => c.kind === 'snmp').length;
+        job.created = result.created;
         logger.info(result, 'link discovery done');
       } catch (err) {
+        job.status = 'error';
+        job.finishedAt = nowIso();
+        job.error = err instanceof Error ? err.message : String(err);
         logger.error(err, 'link discovery failed');
       }
     })();
-    await auditRequest(app, request, 'topology.discover.links', 'topology');
-    return reply.code(202).send({ status: 'running', message: 'Обнаружение связей запущено (LLDP + Bridge MIB)' });
+    await auditRequest(app, request, 'topology.discover.links', 'topology', undefined, { jobId });
+    return reply.code(202).send({ status: 'running', jobId, message: 'Обнаружение связей запущено (LLDP + Bridge MIB)' });
   });
+
+  app.get(
+    '/api/topology/discover-links/:jobId',
+    { preHandler: app.requirePerm('topology:read') },
+    async (request, reply) => {
+      const params = z.object({ jobId: z.string().min(1).max(64) }).parse(request.params);
+      const job = JOBS.get(params.jobId);
+      if (!job) return reply.code(404).send({ error: 'job not found' });
+      return reply.send({
+        status: job.status,
+        jobId: job.id,
+        startedAt: job.startedAt,
+        finishedAt: job.finishedAt,
+        lldp: job.lldp,
+        mac: job.mac,
+        created: job.created,
+        error: job.error,
+      });
+    },
+  );
 }

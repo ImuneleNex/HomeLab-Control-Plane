@@ -352,7 +352,7 @@ label { display: block; margin: 10px 0 4px; color: var(--text-dim); font-size: 1
 
 /* context menu */
 .topo-context {
-  position: absolute;
+  position: fixed;
   z-index: 70;
   background: var(--bg-elev-2);
   border: 1px solid var(--border);
@@ -400,6 +400,34 @@ label { display: block; margin: 10px 0 4px; color: var(--text-dim); font-size: 1
   border-radius: 8px;
   padding: 10px 16px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+/* hidden device nodes panel (P2-2) */
+.topo-hidden-panel {
+  position: relative;
+  z-index: 60;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.topo-hidden-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 700;
+  font-size: 12px;
+  margin-bottom: 6px;
+  color: var(--text);
+}
+.topo-hidden-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 13px;
 }
 
 /* ---------- charts ---------- */

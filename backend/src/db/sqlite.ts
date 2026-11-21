@@ -13,6 +13,7 @@ export interface SqliteOptions {
  * Synchronous engine, wrapped in async API for interface parity.
  */
 export class SqliteDb implements Db {
+  readonly dialect = 'sqlite' as const;
   private conn: DatabaseSync;
 
   constructor(private opts: SqliteOptions) {

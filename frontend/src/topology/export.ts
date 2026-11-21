@@ -57,13 +57,44 @@ export function serializeTopologyJson(
   );
 }
 
-export interface ImportedTopology {
-  nodes: Array<{ label: string; nodeType?: string; x?: number; y?: number; color?: string }>;
-  edges: Array<{ sourceNodeId: number; targetNodeId: number; label?: string; linkType?: 'physical' | 'logical' }>;
-  groups: Array<{ name: string; description?: string; color?: string; nodeIds?: number[] }>;
+export interface ImportedNode {
+  id: number;
+  label: string;
+  nodeType?: string;
+  x?: number;
+  y?: number;
+  color?: string;
+  /** Carried through the round-trip but never created — imported nodes are always manual. */
+  deviceId?: number | null;
 }
 
-/** Parse an imported topology JSON bundle (validates shape, throws on garbage). */
+export interface ImportedEdge {
+  sourceNodeId: number;
+  targetNodeId: number;
+  label?: string;
+  linkType?: 'physical' | 'logical';
+  speedMbps?: number | null;
+  confidence?: number;
+}
+
+export interface ImportedGroup {
+  name: string;
+  description?: string;
+  color?: string;
+  nodeIds?: number[];
+}
+
+export interface ImportedTopology {
+  nodes: ImportedNode[];
+  edges: ImportedEdge[];
+  groups: ImportedGroup[];
+}
+
+/**
+ * Parse an imported topology JSON bundle. Validates the full graph BEFORE
+ * returning: missing/duplicate node ids and edges/groups referencing unknown
+ * nodes abort the import, so the caller never starts a partial insert (P1-4).
+ */
 export function parseTopologyImport(text: string): ImportedTopology {
   let data: unknown;
   try {
@@ -76,40 +107,71 @@ export function parseTopologyImport(text: string): ImportedTopology {
   if (d.format !== 'homelab-control-plane/topology') {
     throw new Error('Незнакомый формат — ожидается экспорт из этой системы');
   }
-  const nodes = Array.isArray(d.nodes) ? d.nodes : [];
-  const edges = Array.isArray(d.edges) ? d.edges : [];
-  const groups = Array.isArray(d.groups) ? d.groups : [];
-  return {
-    nodes: nodes.map((n) => {
-      const o = n as Record<string, unknown>;
-      return {
-        label: String(o.label ?? ''),
-        nodeType: o.nodeType ? String(o.nodeType) : undefined,
-        x: typeof o.x === 'number' ? o.x : undefined,
-        y: typeof o.y === 'number' ? o.y : undefined,
-        color: o.color ? String(o.color) : undefined,
-      };
-    }),
-    edges: edges.map((e) => {
-      const o = e as Record<string, unknown>;
-      const raw = o.linkType ? String(o.linkType) : undefined;
-      return {
-        sourceNodeId: Number(o.sourceNodeId),
-        targetNodeId: Number(o.targetNodeId),
-        label: o.label ? String(o.label) : undefined,
-        linkType: raw === 'physical' || raw === 'logical' ? raw : undefined,
-      };
-    }),
-    groups: groups.map((g) => {
-      const o = g as Record<string, unknown>;
-      return {
-        name: String(o.name ?? ''),
-        description: o.description ? String(o.description) : undefined,
-        color: o.color ? String(o.color) : undefined,
-        nodeIds: Array.isArray(o.nodeIds) ? o.nodeIds.map(Number) : undefined,
-      };
-    }),
-  };
+
+  const rawNodes = Array.isArray(d.nodes) ? d.nodes : [];
+  const rawEdges = Array.isArray(d.edges) ? d.edges : [];
+  const rawGroups = Array.isArray(d.groups) ? d.groups : [];
+
+  const nodes: ImportedNode[] = [];
+  const seenIds = new Set<number>();
+  for (const n of rawNodes) {
+    const o = n as Record<string, unknown>;
+    const id = Number(o.id);
+    if (!Number.isInteger(id)) throw new Error('Импорт: у узла отсутствует корректный id');
+    if (seenIds.has(id)) throw new Error(`Импорт: дублирующийся id узла ${id}`);
+    seenIds.add(id);
+    const label = String(o.label ?? '').trim();
+    if (!label) throw new Error(`Импорт: у узла ${id} пустое имя`);
+    nodes.push({
+      id,
+      label,
+      nodeType: o.nodeType ? String(o.nodeType) : undefined,
+      x: typeof o.x === 'number' ? o.x : undefined,
+      y: typeof o.y === 'number' ? o.y : undefined,
+      color: o.color ? String(o.color) : undefined,
+      deviceId: typeof o.deviceId === 'number' ? o.deviceId : null,
+    });
+  }
+  if (nodes.length === 0) throw new Error('Импорт: в файле нет узлов');
+
+  const edges: ImportedEdge[] = [];
+  for (const e of rawEdges) {
+    const o = e as Record<string, unknown>;
+    const s = Number(o.sourceNodeId);
+    const t = Number(o.targetNodeId);
+    if (!seenIds.has(s) || !seenIds.has(t)) {
+      throw new Error(`Импорт: ребро ${s}→${t} ссылается на неизвестный узел`);
+    }
+    const raw = o.linkType ? String(o.linkType) : undefined;
+    edges.push({
+      sourceNodeId: s,
+      targetNodeId: t,
+      label: o.label ? String(o.label) : undefined,
+      linkType: raw === 'physical' || raw === 'logical' ? raw : undefined,
+      speedMbps: typeof o.speedMbps === 'number' ? o.speedMbps : undefined,
+      confidence: typeof o.confidence === 'number' ? o.confidence : undefined,
+    });
+  }
+
+  const groups: ImportedGroup[] = [];
+  for (const g of rawGroups) {
+    const o = g as Record<string, unknown>;
+    const name = String(o.name ?? '').trim();
+    const nodeIds = Array.isArray(o.nodeIds) ? o.nodeIds.map(Number) : [];
+    for (const nid of nodeIds) {
+      if (!seenIds.has(nid)) {
+        throw new Error(`Импорт: группа «${name || '?'}» ссылается на неизвестный узел ${nid}`);
+      }
+    }
+    groups.push({
+      name,
+      description: o.description ? String(o.description) : undefined,
+      color: o.color ? String(o.color) : undefined,
+      nodeIds,
+    });
+  }
+
+  return { nodes, edges, groups };
 }
 
 /** Build an SVG document string for the current graph. */
@@ -119,11 +181,20 @@ export function buildSvg(
   width: number,
   height: number,
 ): string {
-  const { x, y } = getNodesBounds(nodes);
-  const bounds = { x: Math.min(x, 0), y: Math.min(y, 0), width: width * 2, height: height * 2 };
-  const fit = getViewportForBounds(bounds, width, height, 0.1, 1.5, 0.1);
-  const offsetX = (width - (bounds.width * fit.zoom)) / 2 + bounds.x * fit.zoom;
-  const offsetY = (height - (bounds.height * fit.zoom)) / 2 + bounds.y * fit.zoom;
+  // P3-1: fit against the REAL node bounds + padding; the canvas width/height
+  // stay as parameters. `getViewportForBounds` returns the pan/zoom that fits
+  // the graph inside the canvas, so the group transform is just translate+scale.
+  const PADDING = 40;
+  if (nodes.length === 0) {
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+  <rect width="100%" height="100%" fill="#0d1117" />
+</svg>`;
+  }
+  const bounds = getNodesBounds(nodes);
+  const fit = getViewportForBounds(bounds, width, height, 0.1, 1.5, PADDING);
+  const offsetX = fit.x;
+  const offsetY = fit.y;
 
   const nodeW = 160;
   const nodeH = 64;

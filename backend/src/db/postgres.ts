@@ -15,6 +15,7 @@ export interface PostgresOptions {
 }
 
 export class PostgresDb implements Db {
+  readonly dialect = 'postgres' as const;
   private pool: pg.Pool;
 
   constructor(opts: PostgresOptions) {
@@ -65,6 +66,7 @@ export class PostgresDb implements Db {
   private withTxDb(client: pg.PoolClient): Db {
     const self = this;
     return {
+      dialect: 'postgres' as const,
       async query<T>(sql: string, params: unknown[] = []) {
         const res = await client.query(toPgSql(sql), params);
         return res.rows as T[];

@@ -35,7 +35,7 @@ describe('database migrations (sqlite)', () => {
   it('applies the initial schema with all tables', async () => {
     const db = createSqliteDb(':memory:');
     const applied = await runMigrations(db, 'sqlite');
-    expect(applied).toEqual(['1_init', '2_topology_upgrade']);
+    expect(applied).toEqual(['1_init', '2_topology_upgrade', '3_topology_fixes']);
 
     const tables = await db.query<{ name: string }>(
       "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",
@@ -66,6 +66,25 @@ describe('database migrations (sqlite)', () => {
     await db.close();
   });
 
+  it('adds topology fixes columns (hidden + provenance)', async () => {
+    const db = createSqliteDb(':memory:');
+    await runMigrations(db, 'sqlite');
+    const cols = await db.query<{ name: string }>('PRAGMA table_info(topology_nodes)');
+    const names = cols.map((r) => r.name);
+    expect(names).toContain('hidden');
+    expect(names).toContain('type_source');
+    expect(names).toContain('label_source');
+    // Unique indexes from migration 003 exist.
+    const indexes = await db.query<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'uq_topology_%'",
+    );
+    const idxNames = indexes.map((r) => r.name);
+    expect(idxNames).toContain('uq_topology_nodes_device');
+    expect(idxNames).toContain('uq_topology_edges_pair');
+    expect(idxNames).toContain('uq_topology_interfaces_node_name');
+    await db.close();
+  });
+
   it('is idempotent on a second run', async () => {
     const db = createSqliteDb(':memory:');
     await runMigrations(db, 'sqlite');
@@ -81,6 +100,7 @@ describe('database migrations (sqlite)', () => {
     expect(rows).toEqual([
       { version: 1, name: 'init' },
       { version: 2, name: 'topology_upgrade' },
+      { version: 3, name: 'topology_fixes' },
     ]);
     await db.close();
   });
@@ -90,7 +110,10 @@ describe('database migrations (sqlite)', () => {
     await runMigrations(db, 'sqlite');
     await rollbackLast(db, 'sqlite');
     const rows = await db.query<{ version: number }>('SELECT version FROM schema_migrations');
-    expect(rows).toEqual([{ version: 1 }]);
+    expect(rows).toEqual([
+      { version: 1 },
+      { version: 2 },
+    ]);
     await db.close();
   });
 });

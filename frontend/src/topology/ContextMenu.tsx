@@ -1,11 +1,14 @@
 import { useEffect, useRef } from 'react';
 
 export interface ContextMenuState {
+  /** Viewport coordinates (clientX/clientY) — the menu is position: fixed (P2-1). */
   x: number;
   y: number;
   nodeId: number;
   label: string;
   nodeType: string;
+  /** device-backed nodes (isManual=false) can be hidden instead of deleted (P2-2). */
+  isManual: boolean;
 }
 
 interface Props {
@@ -15,12 +18,13 @@ interface Props {
   onClose: () => void;
   onRename: (label: string) => void;
   onChangeType: (nodeType: string) => void;
+  onHide?: () => void;
   onDelete: () => void;
   onAssignGroup: (groupId: number) => void;
   onUnassignGroup: (groupId: number) => void;
 }
 
-/** Right-click popup for a node: rename, retype, group membership, delete. */
+/** Right-click popup for a node: rename, retype, group membership, hide/delete. */
 export function ContextMenu({
   state,
   groups,
@@ -28,6 +32,7 @@ export function ContextMenu({
   onClose,
   onRename,
   onChangeType,
+  onHide,
   onDelete,
   onAssignGroup,
   onUnassignGroup,
@@ -44,11 +49,17 @@ export function ContextMenu({
 
   const memberGroups = groups.filter((g) => g.nodeIds.includes(state.nodeId));
 
+  // Clamp to the viewport so the menu never overflows the right/bottom edge.
+  const MENU_W = 200;
+  const MENU_H = 340;
+  const left = Math.max(4, Math.min(state.x, window.innerWidth - MENU_W - 4));
+  const top = Math.max(4, Math.min(state.y, window.innerHeight - MENU_H - 4));
+
   return (
     <div
       ref={ref}
       className="topo-context"
-      style={{ left: state.x, top: state.y }}
+      style={{ position: 'fixed', left, top }}
       onClick={(e) => e.stopPropagation()}
     >
       <div className="topo-context-title">{state.label}</div>
@@ -94,9 +105,15 @@ export function ContextMenu({
               </button>
             ))}
           <div className="topo-context-sep" />
-          <button className="topo-context-item danger" onClick={() => { onDelete(); onClose(); }}>
-            🗑️ Удалить узел
-          </button>
+          {!state.isManual && onHide ? (
+            <button className="topo-context-item danger" onClick={() => { onHide(); onClose(); }}>
+              🙈 Скрыть узел
+            </button>
+          ) : (
+            <button className="topo-context-item danger" onClick={() => { onDelete(); onClose(); }}>
+              🗑️ Удалить узел
+            </button>
+          )}
         </>
       )}
     </div>
