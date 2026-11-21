@@ -1002,14 +1002,17 @@ export class TopologyService {
   /** Upsert discovered link candidates as edges (idempotent by node pair). */
   private async upsertDiscoveredEdges(candidates: LinkCandidate[]): Promise<number> {
     // P0-3: map by device IP (via the devices table), never by Number(ip).
-    const rows = await this.db.query<{ nodeId: number; ip: string }>(
-      `SELECT tn.id AS nodeId, d.ip AS ip
+    // NOTE: the alias is `node_id` (lowercase) — PostgreSQL folds unquoted
+    // identifiers, so a camelCase alias would come back as lowercase and the
+    // map would silently fill with NaN, dropping every candidate on Postgres.
+    const rows = await this.db.query<{ node_id: number; ip: string }>(
+      `SELECT tn.id AS node_id, d.ip AS ip
        FROM topology_nodes tn
        JOIN devices d ON d.id = tn.device_id
        WHERE tn.device_id IS NOT NULL AND d.ip != ''`,
     );
     const byIp = new Map<string, number>();
-    for (const r of rows) if (r.ip) byIp.set(r.ip, Number(r.nodeId));
+    for (const r of rows) if (r.ip) byIp.set(r.ip, Number(r.node_id));
     let created = 0;
     const now = nowIso();
     for (const c of candidates) {
