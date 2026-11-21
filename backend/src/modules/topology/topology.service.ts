@@ -339,7 +339,19 @@ export class TopologyService {
       sets.push('updated_at = ?');
       params.push(nowIso());
       params.push(id);
-      await this.db.execute(`UPDATE topology_nodes SET ${sets.join(', ')} WHERE id = ?`, params);
+      await this.db.transaction(async (tx) => {
+        await tx.execute(`UPDATE topology_nodes SET ${sets.join(', ')} WHERE id = ?`, params);
+        // Manual type override on a device-backed node propagates to the device,
+        // so the Devices tab and the next syncFromDevices stay consistent.
+        // type_source='manual' + confidence 1 protect it from re-classification
+        // and discovery overwrites (P2-4 provenance).
+        if (patch.nodeType !== undefined && patch.nodeType !== current.nodeType && current.deviceId !== null) {
+          await tx.execute(
+            `UPDATE devices SET device_type = ?, type_source = 'manual', type_confidence = 1, updated_at = ? WHERE id = ?`,
+            [patch.nodeType, nowIso(), current.deviceId],
+          );
+        }
+      });
       for (const c of changes) await this.recordHistory(id, c.field, c.oldValue, c.newValue);
     }
     const updated = await this.getNode(id);

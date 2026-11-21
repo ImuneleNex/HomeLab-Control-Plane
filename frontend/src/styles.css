@@ -177,6 +177,17 @@ label { display: block; margin: 10px 0 4px; color: var(--text-dim); font-size: 1
 .small { font-size: 12px; }
 .right { text-align: right; }
 .nowrap { white-space: nowrap; }
+.device-type-select {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text);
+  font-size: 12px;
+  padding: 2px 4px;
+  max-width: 130px;
+}
+.device-type-select:focus { outline: none; border-color: var(--accent); }
+.device-type-select:disabled { opacity: 0.6; }
 
 .toast-stack {
   position: fixed;

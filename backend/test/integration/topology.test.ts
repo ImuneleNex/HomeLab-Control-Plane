@@ -137,6 +137,45 @@ describe('topology API', () => {
     expect(detailBody.history.some((h) => h.field === 'node_type' && h.newValue === 'firewall')).toBe(true);
   });
 
+  it('propagates a topology node type change to the device (devices tab stays consistent)', async () => {
+    const devId = await createDevice('192.168.3.10', 'fw-01', 'server');
+    const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number; deviceId: number | null }> };
+    const node = nodes.find((n) => n.deviceId === devId)!;
+    expect(node).toBeDefined();
+
+    const res = await t.app.inject({
+      method: 'PUT',
+      url: `/api/topology/nodes/${node.id}`,
+      headers: headers(),
+      payload: { nodeType: 'firewall' },
+    });
+    expect(res.statusCode).toBe(200);
+
+    // The device record itself must reflect the new type with manual provenance,
+    // because the Devices tab reads devices.device_type (P2-4 provenance model).
+    const devRes = await t.app.inject({
+      method: 'GET',
+      url: `/api/devices/${devId}`,
+      headers: headers(),
+    });
+    expect(devRes.statusCode).toBe(200);
+    const { device } = JSON.parse(devRes.body) as {
+      device: { deviceType: string; typeSource: string; typeConfidence: number };
+    };
+    expect(device.deviceType).toBe('firewall');
+    expect(device.typeSource).toBe('manual');
+    expect(device.typeConfidence).toBe(1);
+
+    // A follow-up syncFromDevices must NOT revert the manual type back.
+    const resync = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    expect(resync.statusCode).toBe(200);
+    const resyncBody = JSON.parse(resync.body) as {
+      nodes: Array<{ id: number; nodeType: string }>;
+    };
+    expect(resyncBody.nodes.find((n) => n.id === node.id)!.nodeType).toBe('firewall');
+  });
+
   it('creates and updates an edge with interfaces and speed', async () => {
     const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number }> };

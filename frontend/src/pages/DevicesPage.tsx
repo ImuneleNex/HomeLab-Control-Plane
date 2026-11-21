@@ -133,6 +133,7 @@ export function DevicesPage() {
 function DeviceRow({ device, onChanged }: { device: Device; onChanged: () => void }) {
   const toast = useToast();
   const [confirming, setConfirming] = useState(false);
+  const [busyType, setBusyType] = useState(false);
 
   async function remove() {
     try {
@@ -144,13 +145,39 @@ function DeviceRow({ device, onChanged }: { device: Device; onChanged: () => voi
     }
   }
 
+  async function changeType(next: DeviceType) {
+    if (next === device.deviceType) return;
+    setBusyType(true);
+    try {
+      await api.updateDevice(device.id, { deviceType: next });
+      toast.ok(`Тип устройства обновлён: ${next}`);
+      onChanged();
+    } catch (err) {
+      toast.err(err instanceof Error ? err.message : 'Ошибка');
+    } finally {
+      setBusyType(false);
+    }
+  }
+
   return (
     <tr>
       <td>{device.name || device.hostname || '—'}</td>
       <td className="mono">{device.ip}</td>
       <td className="mono muted">{device.mac || '—'}</td>
       <td className="small">{device.vendor || '—'}</td>
-      <td className="small">{device.deviceType}</td>
+      <td className="small">
+        <select
+          className="device-type-select"
+          value={device.deviceType}
+          disabled={busyType}
+          title="Сменить тип устройства"
+          onChange={(e) => void changeType(e.target.value as DeviceType)}
+        >
+          {DEVICE_TYPES.map((t) => (
+            <option key={t} value={t}>{t}</option>
+          ))}
+        </select>
+      </td>
       <td>
         <span className={`badge ${statusClass(device.status)}`}>
           {device.status === 'online' ? 'онлайн' : device.status === 'offline' ? 'офлайн' : 'неизвестно'}
