@@ -288,7 +288,13 @@ export class DevicesService {
       sets.push('vendor = ?'); params.push(lookupVendor(mac));
     }
     if (input.hostname !== undefined) { sets.push('hostname = ?'); params.push(input.hostname); }
-    if (input.deviceType !== undefined) { sets.push('device_type = ?'); params.push(input.deviceType); }
+    if (input.deviceType !== undefined) {
+      sets.push('device_type = ?'); params.push(input.deviceType);
+      // Manual override: lock the type so classification/discovery can't
+      // revert it to 'unknown' later (provenance model).
+      sets.push('type_source = ?'); params.push('manual');
+      sets.push('type_confidence = ?'); params.push(1);
+    }
     if (input.os !== undefined) { sets.push('os = ?'); params.push(input.os); }
     if (input.vendor !== undefined) { sets.push('vendor = ?'); params.push(input.vendor); }
     if (input.model !== undefined) { sets.push('model = ?'); params.push(input.model); }
