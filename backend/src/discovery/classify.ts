@@ -22,6 +22,8 @@ export const DEVICE_TYPES: DeviceType[] = [
   'ap',
   'iot',
   'camera',
+  'tv',
+  'speaker',
   'vm',
   'unknown',
 ];
@@ -200,6 +202,10 @@ function voteHostname(hostname: string, votes: Vote[]): void {
     add('laptop', 0.8, 'hostname');
   } else if (/(iphone|ipad|phone|android|mobile|galaxy|pixel|xiaomi)/.test(hostname)) {
     add('smartphone', 0.8, 'hostname');
+  } else if (/(^|[-_.])(tv|smart[-_.]?tv|tizen|webos|androidtv|roku|chromecast|firetv|appletv|samsungtv|lg[-_.]?tv)([-_.]|$)/.test(hostname)) {
+    add('tv', 0.8, 'hostname');
+  } else if (/(^|[-_.])(speaker|smart[-_.]?speaker|yandex|homepod|alexa|echo[-_.]?dot|station|soundbar|sonos)([-_.]|$)/.test(hostname)) {
+    add('speaker', 0.8, 'hostname');
   } else if (/(sensor|plug|bulb|echo|nest|tv|roku|chromecast|hub|door|lock|thermostat)/.test(hostname)) {
     add('iot', 0.8, 'hostname');
   } else if (/(desktop|workstation|pc\d|^pc-|client\d)/.test(hostname)) {
@@ -249,8 +255,14 @@ function voteSysDescr(descr: string, votes: Vote[]): void {
     add('laptop', 0.5);
   } else if (/(android)/.test(descr)) {
     add('smartphone', 0.9);
-  } else if (/(apple tv|airplay)/.test(descr)) {
-    add('iot', 0.9);
+  } else if (/(smart[-_ ]?tv|tizen|webos|android[-_ ]?tv|roku|chromecast|fire tv|apple[-_ ]?tv|samsung tv|lg tv|mi[-_ ]?tv)/.test(descr)) {
+    add('tv', 0.9);
+  } else if (/(homepod|alexa|echo dot|yandex|smart[-_ ]?speaker|sonos|soundbar)/.test(descr)) {
+    add('speaker', 0.9);
+  } else if (/(airplay)/.test(descr)) {
+    add('speaker', 0.5);
+    add('tv', 0.3);
+    add('smartphone', 0.2);
   }
 }
 
@@ -304,7 +316,8 @@ function voteHttp(header: string, votes: Vote[]): void {
   else if (/(epson|brother|lexmark|canon|hp)/.test(header)) add('printer', 0.9);
   else if (/(hikvision|dahua|axis)/.test(header)) add('camera', 0.9);
   else if (/(pfsense|opnsense|fortinet|sonicwall)/.test(header)) add('firewall', 0.9);
-  else if (/(airplay|appletv)/.test(header)) add('iot', 0.9);
+  else if (/(tizen|webos|roku|chromecast|firetv|appletv|androidtv)/.test(header)) add('tv', 0.9);
+  else if (/(homepod|alexa|sonos|airplay)/.test(header)) add('speaker', 0.8);
   else if (/(android|iphone|ios)/.test(header)) add('smartphone', 0.9);
 }
 
@@ -332,8 +345,9 @@ function voteMdns(services: string[], votes: Vote[]): void {
     votes.push({ type, weight, source: 'mdns' });
   const s = services.join(' ');
   if (/_ipp|_printer/.test(s)) add('printer', 0.9);
-  if (/_apple-mobdev|_companion-link|_airplay/.test(s)) add('smartphone', 0.7);
-  if (/_googlecast|_hap|_airplay|_music|_rsp/.test(s)) add('iot', 0.6);
+  if (/_apple-mobdev|_companion-link/.test(s)) add('smartphone', 0.7);
+  if (/_raop|_music/.test(s)) add('speaker', 0.7);
+  if (/_googlecast|_hap|_airplay|_rsp/.test(s)) add('iot', 0.6);
   if (/_smb|_afp|_nfs/.test(s)) add('nas', 0.5);
   if (/_ssh/.test(s)) add('server', 0.5);
   if (/_workstation|_adisk/.test(s)) add('workstation', 0.6);

@@ -11,6 +11,8 @@ export type DeviceType =
   | 'ap'
   | 'iot'
   | 'camera'
+  | 'tv'
+  | 'speaker'
   | 'vm'
   | 'unknown';
 

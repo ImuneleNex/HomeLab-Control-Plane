@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { classifyDevice, DEVICE_TYPES } from '../../src/discovery/classify.js';
 
 describe('device classifier', () => {
-  it('exposes the 14 supported categories', () => {
-    expect(DEVICE_TYPES).toHaveLength(14);
+  it('exposes the 16 supported categories', () => {
+    expect(DEVICE_TYPES).toHaveLength(16);
     expect(DEVICE_TYPES).toContain('router');
     expect(DEVICE_TYPES).toContain('switch');
     expect(DEVICE_TYPES).toContain('firewall');
@@ -16,6 +16,8 @@ describe('device classifier', () => {
     expect(DEVICE_TYPES).toContain('ap');
     expect(DEVICE_TYPES).toContain('iot');
     expect(DEVICE_TYPES).toContain('camera');
+    expect(DEVICE_TYPES).toContain('tv');
+    expect(DEVICE_TYPES).toContain('speaker');
     expect(DEVICE_TYPES).toContain('vm');
     expect(DEVICE_TYPES).toContain('unknown');
   });
@@ -89,6 +91,37 @@ describe('device classifier', () => {
     expect(r.deviceType).toBe('server');
     expect(r.typeSource).toBe('ssh');
     expect(r.os).toBe('Linux');
+  });
+
+  it('classifies a smart TV via hostname (not as plain iot)', () => {
+    const r = classifyDevice({ vendor: 'Samsung', hostname: 'livingroom-tv' });
+    expect(r.deviceType).toBe('tv');
+    expect(r.typeSource).toBe('hostname');
+    expect(r.confidence).toBeGreaterThan(0.5);
+  });
+
+  it('classifies a smart TV via sysDescr (webOS/Tizen)', () => {
+    const r = classifyDevice({ sysDescr: 'LG webOS TV UM7300 03.20.10' });
+    expect(r.deviceType).toBe('tv');
+    expect(r.typeSource).toBe('snmp_sysdescr');
+  });
+
+  it('classifies a Yandex Station via hostname', () => {
+    const r = classifyDevice({ hostname: 'yandex-station-kitchen' });
+    expect(r.deviceType).toBe('speaker');
+    expect(r.typeSource).toBe('hostname');
+  });
+
+  it('classifies an Apple HomePod via hostname', () => {
+    const r = classifyDevice({ vendor: 'Apple', hostname: 'homepod-living' });
+    expect(r.deviceType).toBe('speaker');
+    expect(r.confidence).toBeGreaterThan(0.3);
+  });
+
+  it('classifies a speaker via mDNS audio service', () => {
+    const r = classifyDevice({ mdnsServices: ['_raop._tcp', '_airplay._tcp'] });
+    expect(r.deviceType).toBe('speaker');
+    expect(r.typeSource).toBe('mdns');
   });
 
   it('returns unknown with zero confidence when no evidence', () => {

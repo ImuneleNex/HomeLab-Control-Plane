@@ -45,7 +45,9 @@ export function inferDeviceType(vendor: string, hostname: string): DeviceType {
     if (/(macbook|mac|laptop|thinkpad|surface)/.test(h)) return 'laptop';
     return 'workstation';
   }
-  if (/(espressif|itead|sonoff|arduino|tuya|zigbee)/.test(v) || /(sensor|plug|bulb|cam|echo|nest|tv|roku)/.test(h)) {
+  if (/(tv|tizen|webos|roku|chromecast|firetv|appletv|androidtv)/.test(h)) return 'tv';
+  if (/(speaker|yandex|homepod|alexa|echo|soundbar|sonos)/.test(h)) return 'speaker';
+  if (/(espressif|itead|sonoff|arduino|tuya|zigbee)/.test(v) || /(sensor|plug|bulb|cam|nest|hub|lock|thermostat)/.test(h)) {
     return 'iot';
   }
   if (/(vmware|kvm|qemu|xen|hyper-v)/.test(v) || h.includes('vm')) return 'vm';
