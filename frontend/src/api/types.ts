@@ -5,8 +5,8 @@ export type Severity = 'info' | 'warning' | 'critical';
 export type DeviceStatus = 'online' | 'offline' | 'unknown';
 export type DeviceType =
   | 'router' | 'switch' | 'firewall' | 'server' | 'nas' | 'workstation'
-  | 'laptop' | 'smartphone' | 'printer' | 'ap' | 'iot' | 'camera' | 'vm'
-  | 'unknown';
+  | 'laptop' | 'smartphone' | 'printer' | 'ap' | 'iot' | 'camera' | 'tv'
+  | 'speaker' | 'vm' | 'unknown';
 
 // ---------- auth ----------
 export interface User {

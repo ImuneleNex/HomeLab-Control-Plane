@@ -10,7 +10,8 @@ import type { Device, DeviceType } from '../api/types';
 
 const DEVICE_TYPES: DeviceType[] = [
   'router', 'switch', 'firewall', 'server', 'nas', 'workstation',
-  'laptop', 'smartphone', 'printer', 'ap', 'iot', 'camera', 'vm', 'unknown',
+  'laptop', 'smartphone', 'printer', 'ap', 'iot', 'camera', 'tv', 'speaker',
+  'vm', 'unknown',
 ];
 
 const POLL = 20000;

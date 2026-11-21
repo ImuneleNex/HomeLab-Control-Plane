@@ -14,13 +14,15 @@ export const TYPE_LABELS: Record<DeviceType, string> = {
   ap: 'Точка доступа',
   iot: 'IoT',
   camera: 'Камера',
+  tv: 'Smart TV',
+  speaker: 'Умная колонка',
   vm: 'Виртуальная машина',
   unknown: 'Неизвестное',
 };
 
 export const DEVICE_TYPES: DeviceType[] = [
   'router', 'switch', 'firewall', 'server', 'nas', 'workstation', 'laptop',
-  'smartphone', 'printer', 'ap', 'iot', 'camera', 'vm', 'unknown',
+  'smartphone', 'printer', 'ap', 'iot', 'camera', 'tv', 'speaker', 'vm', 'unknown',
 ];
 
 /** Node fill color per category (GitHub-dark palette). */
@@ -37,6 +39,8 @@ export const TYPE_COLORS: Record<DeviceType, string> = {
   ap: '#39c5cf',
   iot: '#8b949e',
   camera: '#d2a8ff',
+  tv: '#f0c674',
+  speaker: '#c9e36a',
   vm: '#2ea043',
   unknown: '#8b949e',
 };
@@ -55,6 +59,8 @@ export const TYPE_ICONS: Record<DeviceType, string> = {
   ap: '📶',
   iot: '💡',
   camera: '📷',
+  tv: '📺',
+  speaker: '🔊',
   vm: '☁️',
   unknown: '❓',
 };

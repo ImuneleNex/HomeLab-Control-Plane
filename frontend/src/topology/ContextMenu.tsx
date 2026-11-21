@@ -76,7 +76,7 @@ export function ContextMenu({
       <button
         className="topo-context-item"
         onClick={() => {
-          const next = window.prompt('Новый тип (router, switch, firewall, server, nas, workstation, laptop, smartphone, printer, ap, iot, camera, vm)', state.nodeType);
+          const next = window.prompt('Новый тип (router, switch, firewall, server, nas, workstation, laptop, smartphone, printer, ap, iot, camera, tv, speaker, vm)', state.nodeType);
           if (next && next.trim()) onChangeType(next.trim().toLowerCase());
           onClose();
         }}
