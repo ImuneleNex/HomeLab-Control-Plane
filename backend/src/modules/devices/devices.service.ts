@@ -8,6 +8,7 @@ import type { DiscoveredDevice, DeviceStatus, DeviceType } from '../../discovery
 import { PingProbe } from '../../discovery/ping.js';
 import { SystemExecutor } from '../../discovery/executor.js';
 import { reverseLookup } from '../../discovery/dns.js';
+import { deriveSubnet } from '../topology/topology.service.js';
 import { logger } from '../../logger.js';
 
 export interface DeviceRecord {
@@ -44,6 +45,7 @@ export interface CreateDeviceInput {
   os?: string;
   model?: string;
   notes?: string;
+  subnet?: string;
   isManaged?: boolean;
   isMonitored?: boolean;
 }
@@ -80,6 +82,7 @@ export class DevicesService {
         [d.ip],
       );
       const now = nowIso();
+      const subnet = deriveSubnet(d.ip);
       if (existing) {
         await this.db.execute(
           `UPDATE devices SET
@@ -90,7 +93,7 @@ export class DevicesService {
              model = CASE WHEN ? = '' THEN model ELSE ? END,
              type_source = CASE WHEN ? = 'unknown' THEN type_source ELSE ? END,
              type_confidence = CASE WHEN ? = 0 THEN type_confidence ELSE ? END,
-             metadata = ?, updated_at = ?
+             metadata = ?, subnet = ?, updated_at = ?
            WHERE id = ?`,
           [
             d.mac, d.mac,
@@ -107,6 +110,7 @@ export class DevicesService {
             d.typeConfidence ?? 0,
             d.typeConfidence ?? 0,
             JSON.stringify(d.metadata),
+            subnet,
             now,
             existing.id,
           ],
@@ -117,8 +121,8 @@ export class DevicesService {
           `INSERT INTO devices
              (name, ip, mac, hostname, vendor, device_type, os, status, source,
               is_managed, is_monitored, model, type_source, type_confidence,
-              metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'discovered', 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              subnet, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'discovered', 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             d.hostname || d.ip,
             d.ip,
@@ -131,6 +135,7 @@ export class DevicesService {
             d.model ?? '',
             d.typeSource ?? 'unknown',
             d.typeConfidence ?? 0,
+            subnet,
             JSON.stringify(d.metadata),
             now,
             now,
@@ -164,13 +169,14 @@ export class DevicesService {
     const model = input.model ?? classification.model;
     const typeSource = input.deviceType ? 'manual' : classification.typeSource;
     const typeConfidence = input.deviceType ? 1 : classification.confidence;
+    const subnet = input.subnet ?? deriveSubnet(ip);
     const now = nowIso();
     const rows = await this.db.query<{ id: number }>(
       `INSERT INTO devices
          (name, ip, mac, hostname, vendor, device_type, os, status, source,
           is_managed, is_monitored, model, type_source, type_confidence,
-          notes, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'unknown', 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+          subnet, notes, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'unknown', 'manual', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
       [
         input.name ?? hostname ?? ip,
         ip,
@@ -184,6 +190,7 @@ export class DevicesService {
         model,
         typeSource,
         typeConfidence,
+        subnet,
         input.notes ?? '',
         JSON.stringify({}),
         null,
@@ -269,7 +276,12 @@ export class DevicesService {
     const sets: string[] = [];
     const params: unknown[] = [];
     if (input.name !== undefined) { sets.push('name = ?'); params.push(input.name); }
-    if (input.ip !== undefined) { sets.push('ip = ?'); params.push(input.ip.trim()); }
+    if (input.ip !== undefined) {
+      const newIp = input.ip.trim();
+      sets.push('ip = ?'); params.push(newIp);
+      // Re-derive the subnet when the address changes (P1-2).
+      if (input.subnet === undefined) { sets.push('subnet = ?'); params.push(deriveSubnet(newIp)); }
+    }
     if (input.mac !== undefined) {
       const mac = normalizeMac(input.mac) ?? input.mac.toLowerCase();
       sets.push('mac = ?'); params.push(mac);

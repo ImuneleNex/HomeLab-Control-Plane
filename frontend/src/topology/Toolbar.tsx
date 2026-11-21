@@ -32,6 +32,10 @@ interface Props {
   groups: Array<{ id: number; name: string }>;
   canWrite: boolean;
   layoutBusy: boolean;
+  discovering: boolean;
+  importing: boolean;
+  hiddenCount: number;
+  onShowHidden: () => void;
   onLayout: (kind: 'hierarchical' | 'force' | 'circular' | 'manual') => void;
   onDiscover: () => void;
   onExport: (format: ExportFormat) => void;
@@ -50,6 +54,10 @@ export function Toolbar({
   groups,
   canWrite,
   layoutBusy,
+  discovering,
+  importing,
+  hiddenCount,
+  onShowHidden,
   onLayout,
   onDiscover,
   onExport,
@@ -62,13 +70,10 @@ export function Toolbar({
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
+      // The page owns the import flow (validation + batch POST) and shows the
+      // success/error toasts itself — just forward the text here.
       const text = String(reader.result ?? '');
-      try {
-        onImport(text);
-        toast.ok('Топология импортирована');
-      } catch (err) {
-        toast.err(err instanceof Error ? err.message : 'Ошибка импорта');
-      }
+      onImport(text);
     };
     reader.onerror = () => toast.err('Не удалось прочитать файл');
     reader.readAsText(file);
@@ -107,9 +112,15 @@ export function Toolbar({
           <button
             className="btn ghost small"
             onClick={onDiscover}
+            disabled={discovering}
             title="Обнаружить связи по LLDP и Bridge MIB (SNMP)"
           >
-            🔍 Связи (LLDP)
+            {discovering ? '⏳ Поиск…' : '🔍 Связи (LLDP)'}
+          </button>
+        )}
+        {hiddenCount > 0 && (
+          <button className="btn ghost small" onClick={onShowHidden} title="Скрытые узлы устройств">
+            🙈 Скрытые ({hiddenCount})
           </button>
         )}
       </div>
@@ -149,7 +160,9 @@ export function Toolbar({
         <button className="btn tiny ghost" onClick={() => onExport('svg')}>SVG</button>
         <button className="btn tiny ghost" onClick={() => onExport('json')}>JSON</button>
         <button className="btn tiny ghost" onClick={() => onExport('graphml')}>GraphML</button>
-        <button className="btn tiny" onClick={() => fileRef.current?.click()}>Импорт JSON</button>
+        <button className="btn tiny" disabled={importing} onClick={() => fileRef.current?.click()}>
+          {importing ? 'Импорт…' : 'Импорт JSON'}
+        </button>
         <input
           ref={fileRef}
           type="file"

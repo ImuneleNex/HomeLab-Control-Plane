@@ -11,6 +11,7 @@ import {
   useNodesState,
   useEdgesState,
   useReactFlow,
+  useNodesInitialized,
   type Connection,
   type Edge,
   type EdgeChange,
@@ -18,13 +19,13 @@ import {
   type NodeChange,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
+import type { TopologyNode, TopologySnapshot } from '../api/types';
 import { useToast } from '../components/Toast';
 import { Spinner } from '../components/Spinner';
 import { useAuth } from '../auth/store';
 import { useAsync } from '../lib/useAsync';
 import { useEvents } from '../ws/useEvents';
-import type { TopologySnapshot } from '../api/types';
 import { TopologyNodeComponent, type TopologyFlowNode } from '../topology/TopologyNode';
 import { DetailPanel } from '../topology/DetailPanel';
 import { Toolbar, DEFAULT_FILTERS, type TopologyFilters } from '../topology/Toolbar';
@@ -38,10 +39,20 @@ import {
   parseTopologyImport,
   serializeTopologyJson,
   type ExportFormat,
+  type ImportedTopology,
 } from '../topology/export';
+import {
+  collectFinalPositions,
+  createDebouncedSaver,
+  type DebouncedSaver,
+  type NodePosition,
+} from '../topology/persist';
 import { typeColor } from '../topology/constants';
 
 const SAVE_DELAY_MS = 800;
+/** Upper bound for waiting on a discovery job (P2-3). */
+const DISCOVER_TIMEOUT_MS = 120_000;
+const DISCOVER_POLL_MS = 1000;
 
 function toFlowNode(n: TopologySnapshot['nodes'][number]): TopologyFlowNode {
   return {
@@ -92,7 +103,25 @@ function TopologyInner() {
   const [context, setContext] = useState<ContextMenuState | null>(null);
   const [layoutBusy, setLayoutBusy] = useState(false);
   const [discovering, setDiscovering] = useState(false);
-  const saveTimer = useRef<number | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [hiddenNodes, setHiddenNodes] = useState<TopologyNode[]>([]);
+  const [showHidden, setShowHidden] = useState(false);
+
+  // Debounced layout saver — created once; payload is the FINAL drag positions
+  // computed straight from the node changes (P1-3), never from the render
+  // closure.
+  const saverRef = useRef<DebouncedSaver<NodePosition[]> | null>(null);
+  if (saverRef.current === null) {
+    saverRef.current = createDebouncedSaver((positions) => {
+      void api
+        .saveTopologyLayout(positions)
+        .catch((err) => toast.err(err instanceof Error ? err.message : 'Ошибка сохранения позиций'));
+    }, SAVE_DELAY_MS);
+  }
+  useEffect(() => {
+    const saver = saverRef.current;
+    return () => saver?.flush();
+  }, []);
 
   // Rebuild the graph whenever the server snapshot changes.
   useEffect(() => {
@@ -100,6 +129,15 @@ function TopologyInner() {
     setNodes(data.nodes.map(toFlowNode));
     setEdges(data.edges.map(toFlowEdge));
   }, [data, setNodes, setEdges]);
+
+  // Load the list of hidden device nodes alongside each snapshot (P2-2).
+  useEffect(() => {
+    if (!data) return;
+    void api
+      .hiddenNodes()
+      .then(({ nodes: hidden }) => setHiddenNodes(hidden))
+      .catch(() => setHiddenNodes([]));
+  }, [data]);
 
   // Live refresh on topology events over WS.
   useEffect(() => {
@@ -145,37 +183,28 @@ function TopologyInner() {
   const subnets = useMemo(() => (data?.subnets ?? []).map((s) => s.subnet), [data]);
   const groups = useMemo(() => data?.groups ?? [], [data]);
 
-  // ---- layout persistence (debounced) ----
-  const persistLayout = useCallback(
-    (ns: Node[]) => {
-      const positions = ns
-        .filter((n) => !Number.isNaN(n.position.x) && !Number.isNaN(n.position.y))
-        .map((n) => ({ id: Number(n.id.replace('n-', '')), x: Math.round(n.position.x), y: Math.round(n.position.y) }));
-      if (positions.length === 0) return;
-      if (saveTimer.current) window.clearTimeout(saveTimer.current);
-      saveTimer.current = window.setTimeout(() => {
-        void api
-          .saveTopologyLayout(positions)
-          .catch((err) => toast.err(err instanceof Error ? err.message : 'Ошибка сохранения позиций'));
-      }, SAVE_DELAY_MS);
-    },
-    [toast],
-  );
+  // ---- P3-6: fit the graph once per load, after the nodes are measured ----
+  const { fitView } = useReactFlow();
+  const nodesInitialized = useNodesInitialized({ includeHiddenNodes: false });
+  const fittedKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (!data || !nodesInitialized) return;
+    const key = data.updatedAt;
+    if (fittedKey.current === key) return;
+    fittedKey.current = key;
+    window.requestAnimationFrame(() => {
+      void fitView({ padding: 0.2, maxZoom: 1, duration: 400 });
+    });
+  }, [data, nodesInitialized, fitView]);
 
+  // ---- layout persistence (P1-3: final positions straight from changes) ----
   const onNodesChangeHandler = useCallback(
     (changes: NodeChange<TopologyFlowNode>[]) => {
       onNodesChange(changes);
-      const drags = changes.filter(
-        (c): c is Extract<NodeChange<TopologyFlowNode>, { type: 'position' }> =>
-          c.type === 'position' && c.dragging === false,
-      );
-      if (drags.length > 0) {
-        const moved = new Set(drags.map((d) => d.id));
-        const ns = nodes.filter((n) => moved.has(n.id));
-        if (ns.length > 0) persistLayout(ns);
-      }
+      const positions = collectFinalPositions(changes, (id) => Number(id.replace('n-', '')));
+      if (positions.length > 0) saverRef.current?.schedule(positions);
     },
-    [onNodesChange, nodes, persistLayout],
+    [onNodesChange],
   );
 
   const onEdgesChangeHandler = useCallback(
@@ -208,7 +237,15 @@ function TopologyInner() {
           toast.ok('Связь добавлена');
           void run().catch(() => {});
         })
-        .catch((err) => toast.err(err instanceof Error ? err.message : 'Ошибка создания связи'));
+        .catch((err) => {
+          // P2-5: a duplicate pair returns 409 — show the real reason instead
+          // of a success toast.
+          if (err instanceof ApiError && err.statusCode === 409) {
+            toast.err(`Связь уже существует: ${err.message}`);
+          } else {
+            toast.err(err instanceof Error ? err.message : 'Ошибка создания связи');
+          }
+        });
     },
     [canWrite, setEdges, toast, run],
   );
@@ -227,16 +264,23 @@ function TopologyInner() {
   const onPaneClick = useCallback(() => {
     setContext(null);
     setDetailId(null);
+    setShowHidden(false);
   }, []);
 
+  // P2-1: use viewport coordinates (clientX/clientY); the menu is
+  // position: fixed and clamps itself to the viewport.
   const onNodeContextMenu = useCallback(
     (event: React.MouseEvent, node: Node) => {
       event.preventDefault();
-      const flow = document.querySelector('.topology-wrap')?.getBoundingClientRect();
-      const x = flow ? event.clientX - flow.left : event.clientX;
-      const y = flow ? event.clientY - flow.top : event.clientY;
       const d = node.data as TopologyFlowNode['data'];
-      setContext({ x, y, nodeId: d.nodeId, label: d.label, nodeType: d.nodeType });
+      setContext({
+        x: event.clientX,
+        y: event.clientY,
+        nodeId: d.nodeId,
+        label: d.label,
+        nodeType: d.nodeType,
+        isManual: d.isManual !== false,
+      });
       setDetailId(null);
     },
     [],
@@ -285,6 +329,36 @@ function TopologyInner() {
     [canWrite, toast, run],
   );
 
+  // P2-2: device-backed nodes are hidden (never deleted from inventory).
+  const hideNode = useCallback(
+    (id: number) => {
+      if (!canWrite) return;
+      if (!window.confirm('Скрыть узел с карты? Устройство останется в инвентаре.')) return;
+      void api
+        .deleteTopologyNode(id)
+        .then(() => {
+          toast.ok('Узел скрыт');
+          void run().catch(() => {});
+        })
+        .catch((err) => toast.err(err instanceof Error ? err.message : 'Ошибка'));
+    },
+    [canWrite, toast, run],
+  );
+
+  const unhideNode = useCallback(
+    (id: number) => {
+      if (!canWrite) return;
+      void api
+        .unhideNode(id)
+        .then(() => {
+          toast.ok('Узел возвращён на карту');
+          void run().catch(() => {});
+        })
+        .catch((err) => toast.err(err instanceof Error ? err.message : 'Ошибка'));
+    },
+    [canWrite, toast, run],
+  );
+
   const assignGroup = useCallback(
     (nodeId: number, groupId: number) => {
       if (!canWrite) return;
@@ -314,7 +388,6 @@ function TopologyInner() {
   );
 
   // ---- layouts ----
-  const { fitView } = useReactFlow();
   const runLayout = useCallback(
     (kind: LayoutKind) => {
       if (!canWrite && kind !== 'manual') {
@@ -329,52 +402,61 @@ function TopologyInner() {
           return p ? { ...n, position: { x: p.x, y: p.y } } : n;
         }),
       );
-      persistLayout(
-        nodes.map((n) => {
-          const p = result.positions.get(n.id);
-          return p ? { ...n, position: { x: p.x, y: p.y } } : n;
-        }),
-      );
+      const positions: NodePosition[] = [];
+      for (const n of nodes) {
+        const p = result.positions.get(n.id);
+        if (p) positions.push({ id: Number(n.id.replace('n-', '')), x: Math.round(p.x), y: Math.round(p.y) });
+      }
+      if (positions.length > 0) saverRef.current?.schedule(positions);
       window.setTimeout(() => void fitView({ padding: 0.2, duration: 400 }), 50);
       setLayoutBusy(false);
     },
-    [canWrite, filteredNodes, filteredEdges, setNodes, nodes, persistLayout, fitView, toast],
+    [canWrite, filteredNodes, filteredEdges, setNodes, nodes, fitView, toast],
   );
 
-  // ---- discovery ----
+  // ---- discovery (P2-3: job registry + polling) ----
   const runDiscovery = useCallback(() => {
     if (!canWrite) {
       toast.err('Недостаточно прав');
       return;
     }
+    if (discovering) return; // button is disabled anyway
     setDiscovering(true);
     void api
       .discoverLinks()
-      .then((res) => {
-        toast.ok(res.message || 'Обнаружение связей запущено');
-        // Discovery runs asynchronously server-side; poll the snapshot a few
-        // times so newly found edges show up, then stop.
-        let polls = 0;
+      .then(({ jobId }) => {
+        const startedAt = Date.now();
         const timer = window.setInterval(() => {
-          polls++;
+          if (Date.now() - startedAt > DISCOVER_TIMEOUT_MS) {
+            window.clearInterval(timer);
+            setDiscovering(false);
+            toast.err('Таймаут обнаружения связей — задача всё ещё выполняется');
+            return;
+          }
           void api
-            .topology()
-            .then(() => {
-              if (polls >= 3) {
+            .discoverJob(jobId)
+            .then((job) => {
+              if (job.status === 'done') {
                 window.clearInterval(timer);
                 setDiscovering(false);
-                toast.ok('Связи обновлены');
+                toast.ok(`Связи обновлены: LLDP ${job.lldp}, MAC ${job.mac}, создано ${job.created}`);
                 void run().catch(() => {});
+              } else if (job.status === 'error') {
+                window.clearInterval(timer);
+                setDiscovering(false);
+                toast.err(job.error || 'Ошибка обнаружения связей');
               }
             })
-            .catch(() => {});
-        }, 4000);
+            .catch(() => {
+              // transient poll failure — keep polling until the timeout
+            });
+        }, DISCOVER_POLL_MS);
       })
       .catch((err) => {
         setDiscovering(false);
-        toast.err(err instanceof Error ? err.message : 'Ошибка обнаружения');
+        toast.err(err instanceof Error ? err.message : 'Ошибка запуска обнаружения');
       });
-  }, [canWrite, toast, run]);
+  }, [canWrite, discovering, toast, run]);
 
   // ---- export / import ----
   const { getViewport } = useReactFlow();
@@ -391,7 +473,13 @@ function TopologyInner() {
         const graphml = buildGraphML(filteredNodes, filteredEdges);
         downloadBlob(new Blob([graphml], { type: 'application/xml' }), `topology-${base}.graphml`);
       } else if (format === 'json') {
-        const payload = serializeTopologyJson(data?.nodes ?? [], data?.edges ?? [], groups);
+        // P3-2: JSON export honours the same filters as SVG/GraphML/PNG.
+        const visible = new Set(visibleNodeIds);
+        const jsonNodes = (data?.nodes ?? []).filter((n) => visible.has(`n-${n.id}`));
+        const jsonEdges = (data?.edges ?? []).filter(
+          (e) => visible.has(`n-${e.sourceNodeId}`) && visible.has(`n-${e.targetNodeId}`),
+        );
+        const payload = serializeTopologyJson(jsonNodes, jsonEdges, groups);
         downloadBlob(new Blob([payload], { type: 'application/json' }), `topology-${base}.json`);
       } else if (format === 'png') {
         void exportPng(filteredNodes, filteredEdges, vp, width, height).catch((err) =>
@@ -399,50 +487,33 @@ function TopologyInner() {
         );
       }
     },
-    [filteredNodes, filteredEdges, data, groups, getViewport, toast],
+    [filteredNodes, filteredEdges, data, groups, visibleNodeIds, getViewport, toast],
   );
 
+  // P1-4/P3-3: batch import — full client-side validation, then one
+  // transactional backend call. No partial rows on failure.
   const doImport = useCallback(
     (text: string) => {
       if (!canWrite) {
         toast.err('Недостаточно прав для импорта');
         return;
       }
-      const parsed = parseTopologyImport(text);
-      // Import nodes first, then map imported node indices to created ids.
-      void (async () => {
-        const idMap = new Map<number, number>();
-        for (const n of parsed.nodes) {
-          const { node } = await api.createTopologyNode({
-            label: n.label,
-            nodeType: n.nodeType,
-            x: n.x,
-            y: n.y,
-            color: n.color,
-          });
-          idMap.set(idMap.size, node.id);
-        }
-        for (const e of parsed.edges) {
-          const s = idMap.get(e.sourceNodeId);
-          const t = idMap.get(e.targetNodeId);
-          if (s === undefined || t === undefined) continue;
-          await api.createTopologyEdge({
-            sourceNodeId: s,
-            targetNodeId: t,
-            label: e.label,
-            linkType: e.linkType,
-          });
-        }
-        for (const g of parsed.groups) {
-          const { group } = await api.createTopologyGroup({ name: g.name, description: g.description, color: g.color });
-          for (const nid of g.nodeIds ?? []) {
-            const mapped = idMap.get(nid);
-            if (mapped !== undefined) await api.assignNodeToGroup(mapped, group.id);
-          }
-        }
-        toast.ok('Импорт завершён');
-        void run().catch(() => {});
-      })().catch((err) => toast.err(err instanceof Error ? err.message : 'Ошибка импорта'));
+      let parsed: ImportedTopology;
+      try {
+        parsed = parseTopologyImport(text);
+      } catch (err) {
+        toast.err(err instanceof Error ? err.message : 'Ошибка импорта');
+        return;
+      }
+      setImporting(true);
+      void api
+        .importTopology(parsed)
+        .then((res) => {
+          toast.ok(`Импорт завершён: узлов ${res.nodes}, связей ${res.edges}, групп ${res.groups}`);
+          void run().catch(() => {});
+        })
+        .catch((err) => toast.err(err instanceof Error ? err.message : 'Ошибка импорта'))
+        .finally(() => setImporting(false));
     },
     [canWrite, toast, run],
   );
@@ -474,6 +545,7 @@ function TopologyInner() {
       <h1>Топология сети</h1>
       <div className="muted small" style={{ marginBottom: 12 }}>
         Перетаскивайте узлы — позиции сохраняются автоматически. Правый клик по узлу — действия.
+        Экспорт JSON/PNG/SVG/GraphML отражает текущие фильтры.
         {!canWrite && ' Режим просмотра: изменения недоступны.'}
       </div>
 
@@ -484,11 +556,36 @@ function TopologyInner() {
         groups={groups}
         canWrite={canWrite}
         layoutBusy={layoutBusy}
+        discovering={discovering}
+        importing={importing}
+        hiddenCount={hiddenNodes.length}
+        onShowHidden={() => setShowHidden((s) => !s)}
         onLayout={runLayout}
         onDiscover={runDiscovery}
         onExport={doExport}
         onImport={doImport}
       />
+
+      {showHidden && (
+        <div className="topo-hidden-panel">
+          <div className="topo-hidden-title">
+            Скрытые узлы устройств
+            <button className="btn tiny ghost" onClick={() => setShowHidden(false)}>✕</button>
+          </div>
+          {hiddenNodes.length === 0 && <div className="muted small">Нет скрытых узлов</div>}
+          {hiddenNodes.map((n) => (
+            <div key={n.id} className="topo-hidden-row">
+              <span>
+                {n.label}
+                {n.device?.ip ? <span className="mono muted small"> {n.device.ip}</span> : null}
+              </span>
+              {canWrite && (
+                <button className="btn tiny" onClick={() => unhideNode(n.id)}>Вернуть на карту</button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="topology-wrap">
         <ReactFlow
@@ -501,8 +598,6 @@ function TopologyInner() {
           onPaneClick={onPaneClick}
           onNodeContextMenu={onNodeContextMenu}
           onEdgeContextMenu={onEdgeContextMenu}
-          onNodeDragStop={() => {}}
-          fitView
           nodeTypes={{ topoNode: TopologyNodeComponent }}
           proOptions={{ hideAttribution: true }}
           defaultEdgeOptions={{ type: 'smoothstep', animated: false }}
@@ -527,6 +622,21 @@ function TopologyInner() {
             </Panel>
           ))}
         </ReactFlow>
+
+        {context && (
+          <ContextMenu
+            state={context}
+            groups={groups}
+            canWrite={canWrite}
+            onClose={() => setContext(null)}
+            onRename={(label) => renameNode(context.nodeId, label)}
+            onChangeType={(t) => retypeNode(context.nodeId, t)}
+            onHide={context.isManual ? undefined : () => hideNode(context.nodeId)}
+            onDelete={() => deleteNode(context.nodeId)}
+            onAssignGroup={(g) => assignGroup(context.nodeId, g)}
+            onUnassignGroup={(g) => unassignGroup(context.nodeId, g)}
+          />
+        )}
       </div>
 
       {detailId !== null && (
@@ -535,20 +645,6 @@ function TopologyInner() {
           label={nodes.find((n) => Number(n.id.replace('n-', '')) === detailId)?.data.label ?? 'Узел'}
           onClose={() => setDetailId(null)}
           onChanged={() => void run().catch(() => {})}
-        />
-      )}
-
-      {context && (
-        <ContextMenu
-          state={context}
-          groups={groups}
-          canWrite={canWrite}
-          onClose={() => setContext(null)}
-          onRename={(label) => renameNode(context.nodeId, label)}
-          onChangeType={(t) => retypeNode(context.nodeId, t)}
-          onDelete={() => deleteNode(context.nodeId)}
-          onAssignGroup={(g) => assignGroup(context.nodeId, g)}
-          onUnassignGroup={(g) => unassignGroup(context.nodeId, g)}
         />
       )}
 

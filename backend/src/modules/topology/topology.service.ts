@@ -7,9 +7,11 @@ import {
   discoverBridgeFdb,
   matchLldpLinks,
   matchMacLinks,
+  readInterfaces,
   type LinkCandidate,
   type LldpNeighbor,
   type BridgeFdbEntry,
+  type DiscoveredInterface,
   type SnmpOptions,
 } from '../../discovery/links.js';
 import { logger } from '../../logger.js';
@@ -38,6 +40,7 @@ export interface TopologyNode {
   x: number;
   y: number;
   color: string;
+  hidden: boolean;
   createdAt: string;
   updatedAt: string;
   device?: DeviceSummary | null;
@@ -131,8 +134,18 @@ export interface TopologySnapshot {
   updatedAt: string;
 }
 
+/** Raised by createEdge when the same node pair is already connected. */
+export class EdgeConflictError extends Error {
+  readonly code = 'edge_exists';
+  readonly statusCode = 409;
+  constructor(readonly existing: TopologyEdge) {
+    super('Связь между этими узлами уже существует');
+    this.name = 'EdgeConflictError';
+  }
+}
+
 const NODE_COLUMNS =
-  'id, device_id, label, node_type, x, y, color, created_at, updated_at';
+  'id, device_id, label, node_type, x, y, color, hidden, created_at, updated_at';
 const EDGE_COLUMNS =
   'id, source_node_id, target_node_id, label, kind, source_interface, target_interface, speed_mbps, link_type, confidence, created_at, updated_at';
 
@@ -156,11 +169,19 @@ export class TopologyService {
     ]);
     const byDevice = new Map<number, DeviceSummary>();
     for (const d of devices) byDevice.set(Number(d.id), mapDeviceSummary(d));
-    const nodes = nodeRows.map((r) => {
-      const n = mapNode(r);
-      if (n.deviceId !== null) n.device = byDevice.get(n.deviceId) ?? null;
-      return n;
-    });
+    const nodes = nodeRows
+      .filter((r) => Number(r.hidden ?? 0) !== 1)
+      .map((r) => {
+        const n = mapNode(r);
+        if (n.deviceId !== null) {
+          const dev = byDevice.get(n.deviceId);
+          // Fallback: legacy devices have an empty `subnet` column — derive a
+          // /24 prefix on the fly so the subnet filter never empties the map.
+          if (dev && dev.subnet === '') dev.subnet = deriveSubnet(dev.ip);
+          n.device = dev ?? null;
+        }
+        return n;
+      });
     const subnets = detectSubnets(devices.map((d) => String(d.ip ?? '')));
     return {
       nodes,
@@ -171,31 +192,75 @@ export class TopologyService {
     };
   }
 
-  /** Ensure every device has a topology node; drop orphaned nodes. */
+  /** Ensure every device has a topology node; drop orphaned nodes and edges. */
   async syncFromDevices(): Promise<number[]> {
-    const devices = await this.db.query<{ id: number; name: string; device_type: string }>(
-      'SELECT id, name, device_type FROM devices',
-    );
-    // Remove nodes whose device no longer exists (deleted device).
-    await this.db.execute(
-      'DELETE FROM topology_nodes WHERE device_id IS NOT NULL AND device_id NOT IN (SELECT id FROM devices)',
-    );
-    const created: number[] = [];
-    for (const d of devices) {
-      const existing = await this.db.queryOne<{ id: number }>(
-        'SELECT id FROM topology_nodes WHERE device_id = ?',
-        [d.id],
+    return this.db.transaction(async (tx) => {
+      const devices = await tx.query<{ id: number; name: string; device_type: string }>(
+        'SELECT id, name, device_type FROM devices',
       );
-      if (existing) continue;
+      const existing = await tx.query<Record<string, unknown>>(
+        'SELECT id, device_id, label, node_type, hidden, type_source, label_source FROM topology_nodes WHERE device_id IS NOT NULL',
+      );
+      const deviceIds = new Set(devices.map((d) => Number(d.id)));
+      const byDevice = new Map<number, Record<string, unknown>>();
+      for (const n of existing) byDevice.set(Number(n.device_id), n);
+
+      // Remove nodes whose device no longer exists (deleted device) and every
+      // edge incident to them, in the same transaction (P2-4: no dangling edges).
+      const orphanIds = existing
+        .filter((n) => !deviceIds.has(Number(n.device_id)))
+        .map((n) => Number(n.id));
+      if (orphanIds.length > 0) {
+        const ph = orphanIds.map(() => '?').join(',');
+        await tx.execute(
+          `DELETE FROM topology_edges WHERE source_node_id IN (${ph}) OR target_node_id IN (${ph})`,
+          [...orphanIds, ...orphanIds],
+        );
+        await tx.execute(`DELETE FROM topology_nodes WHERE id IN (${ph})`, orphanIds);
+      }
+
+      const created: number[] = [];
       const now = nowIso();
-      const rows = await this.db.query<{ id: number }>(
-        `INSERT INTO topology_nodes (device_id, label, node_type, x, y, color, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-        [d.id, d.name || `device-${d.id}`, d.device_type, randomPos(), randomPos(), '', now, now],
-      );
-      created.push(Number(rows[0]?.id));
-    }
-    return created;
+      for (const d of devices) {
+        const node = byDevice.get(Number(d.id));
+        // Hidden nodes stay hidden — never resurrect, never refresh.
+        if (node && Number(node.hidden ?? 0) === 1) continue;
+        if (!node) {
+          const rows = await tx.query<{ id: number }>(
+            `INSERT INTO topology_nodes (device_id, label, node_type, x, y, color, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+            [d.id, d.name || `device-${d.id}`, d.device_type, randomPos(), randomPos(), '', now, now],
+          );
+          created.push(Number(rows[0]?.id));
+          continue;
+        }
+        const nodeId = Number(node.id);
+        // Refresh type/label only when the user hasn't overridden them.
+        const typeChanged =
+          String(node.node_type ?? '') !== String(d.device_type ?? '') &&
+          String(node.type_source ?? 'auto') === 'auto';
+        const labelChanged =
+          String(node.label ?? '') !== String(d.name ?? '') &&
+          String(node.label_source ?? 'auto') === 'auto';
+        if (typeChanged || labelChanged) {
+          const sets: string[] = [];
+          const params: unknown[] = [];
+          if (typeChanged) {
+            sets.push('node_type = ?');
+            params.push(d.device_type);
+          }
+          if (labelChanged) {
+            sets.push('label = ?');
+            params.push(d.name || `device-${d.id}`);
+          }
+          sets.push('updated_at = ?');
+          params.push(now);
+          params.push(nodeId);
+          await tx.execute(`UPDATE topology_nodes SET ${sets.join(', ')} WHERE id = ?`, params);
+        }
+      }
+      return created;
+    });
   }
 
   async createNode(input: {
@@ -250,10 +315,12 @@ export class TopologyService {
     const changes: Array<{ field: string; oldValue: string; newValue: string }> = [];
     if (patch.label !== undefined && patch.label !== current.label) {
       sets.push('label = ?'); params.push(patch.label);
+      sets.push('label_source = ?'); params.push('manual');
       changes.push({ field: 'label', oldValue: current.label, newValue: patch.label });
     }
     if (patch.nodeType !== undefined && patch.nodeType !== current.nodeType) {
       sets.push('node_type = ?'); params.push(patch.nodeType);
+      sets.push('type_source = ?'); params.push('manual');
       changes.push({ field: 'node_type', oldValue: current.nodeType, newValue: patch.nodeType });
     }
     if (patch.x !== undefined && patch.x !== current.x) {
@@ -289,7 +356,25 @@ export class TopologyService {
     return updated;
   }
 
-  async deleteNode(id: number): Promise<boolean> {
+  /**
+   * Remove a node. Device-backed nodes are hidden (they are re-created by
+   * syncFromDevices otherwise); purely manual nodes are deleted for real.
+   * Returns `{ deleted, hidden }` so the route/UI can react accordingly.
+   */
+  async deleteNode(id: number): Promise<{ deleted: boolean; hidden: boolean }> {
+    const node = await this.getNode(id);
+    if (!node) return { deleted: false, hidden: false };
+    if (node.deviceId !== null) {
+      await this.db.execute('UPDATE topology_nodes SET hidden = 1, updated_at = ? WHERE id = ?', [nowIso(), id]);
+      await this.events.emit({
+        type: 'topology.node.hidden',
+        severity: 'info',
+        sourceType: 'topology',
+        sourceId: id,
+        message: `Узел «${node.label}» скрыт (создан из устройства)`,
+      });
+      return { deleted: false, hidden: true };
+    }
     await this.db.transaction(async (tx) => {
       await tx.execute('DELETE FROM topology_edges WHERE source_node_id = ? OR target_node_id = ?', [id, id]);
       await tx.execute('DELETE FROM topology_interfaces WHERE node_id = ?', [id]);
@@ -304,7 +389,33 @@ export class TopologyService {
       sourceId: id,
       message: `Удалён узел #${id}`,
     });
-    return true;
+    return { deleted: true, hidden: false };
+  }
+
+  /** Bring a hidden device-backed node back. */
+  async unhideNode(id: number): Promise<boolean> {
+    const result = await this.db.execute('UPDATE topology_nodes SET hidden = 0, updated_at = ? WHERE id = ?', [
+      nowIso(),
+      id,
+    ]);
+    if (result.changes > 0) {
+      await this.events.emit({
+        type: 'topology.node.visible',
+        severity: 'info',
+        sourceType: 'topology',
+        sourceId: id,
+        message: `Узел #${id} снова видим`,
+      });
+    }
+    return result.changes > 0;
+  }
+
+  /** List hidden (device-backed) nodes so the UI can offer unhiding. */
+  async listHiddenNodes(): Promise<TopologyNode[]> {
+    const rows = await this.db.query<Record<string, unknown>>(
+      `SELECT ${NODE_COLUMNS} FROM topology_nodes WHERE hidden = 1 ORDER BY id`,
+    );
+    return rows.map(mapNode);
   }
 
   async createEdge(input: {
@@ -317,6 +428,11 @@ export class TopologyService {
     linkType?: string;
     confidence?: number;
   }): Promise<TopologyEdge> {
+    // Reject duplicates up front (P2-5). The unique pair index added in
+    // migration 003 guards against races, but a friendly 409 is better than
+    // a constraint violation.
+    const existing = await this.findEdgeBetween(input.sourceNodeId, input.targetNodeId);
+    if (existing) throw new EdgeConflictError(existing);
     const now = nowIso();
     const rows = await this.db.query<{ id: number }>(
       `INSERT INTO topology_edges
@@ -548,6 +664,101 @@ export class TopologyService {
     }));
   }
 
+  // ---------- import ----------
+
+  /**
+   * Import a topology bundle (as produced by the frontend JSON export).
+   * Runs in one transaction: full graph validation happens before any insert,
+   * so a malformed file never leaves partial rows behind (P1-4, P3-3).
+   *
+   * `deviceId` from the export is ignored — devices are never imported;
+   * imported nodes are always manual (`device_id = NULL`).
+   */
+  async importTopology(input: {
+    nodes: Array<{ id: number; label: string; nodeType?: string; x?: number; y?: number; color?: string }>;
+    edges: Array<{ sourceNodeId: number; targetNodeId: number; label?: string; linkType?: string; speedMbps?: number | null; confidence?: number }>;
+    groups: Array<{ name: string; description?: string; color?: string; nodeIds?: number[] }>;
+  }): Promise<{ nodes: number; edges: number; groups: number }> {
+    const nodeIds = input.nodes.map((n) => Number(n.id));
+    const uniqueIds = new Set(nodeIds);
+    if (nodeIds.length !== uniqueIds.size) throw new Error('Импорт: дублирующиеся id узлов');
+    if (nodeIds.some((id) => !Number.isInteger(id))) throw new Error('Импорт: некорректный id узла');
+    const nodeIdSet = new Set(nodeIds);
+    for (const e of input.edges) {
+      if (!nodeIdSet.has(Number(e.sourceNodeId)) || !nodeIdSet.has(Number(e.targetNodeId))) {
+        throw new Error(`Импорт: ребро ${e.sourceNodeId}→${e.targetNodeId} ссылается на неизвестный узел`);
+      }
+    }
+    for (const g of input.groups) {
+      for (const nid of g.nodeIds ?? []) {
+        if (!nodeIdSet.has(Number(nid))) throw new Error(`Импорт: группа «${g.name}» ссылается на неизвестный узел ${nid}`);
+      }
+    }
+
+    return this.db.transaction(async (tx) => {
+      const now = nowIso();
+      const idMap = new Map<number, number>();
+      const createdNodeIds: number[] = [];
+
+      for (const n of input.nodes) {
+        const rows = await tx.query<{ id: number }>(
+          `INSERT INTO topology_nodes
+             (device_id, label, node_type, x, y, color, created_at, updated_at)
+           VALUES (NULL, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+          [
+            n.label,
+            n.nodeType ?? 'device',
+            n.x ?? 0,
+            n.y ?? 0,
+            n.color ?? '',
+            now,
+            now,
+          ],
+        );
+        const newId = Number(rows[0]?.id);
+        idMap.set(Number(n.id), newId);
+        createdNodeIds.push(newId);
+      }
+
+      let createdEdgeCount = 0;
+      for (const e of input.edges) {
+        const src = idMap.get(Number(e.sourceNodeId));
+        const tgt = idMap.get(Number(e.targetNodeId));
+        if (src === undefined || tgt === undefined || src === tgt) continue;
+        const kind = e.linkType === 'logical' ? 'logical' : 'physical';
+        const label = e.linkType === 'logical' ? (e.label ?? '') : '';
+        await tx.execute(
+          `INSERT INTO topology_edges
+             (source_node_id, target_node_id, label, kind, source_interface, target_interface,
+              speed_mbps, link_type, confidence, created_at, updated_at)
+           VALUES (?, ?, ?, 'imported', '', '', ?, ?, ?, ?, ?)`,
+          [src, tgt, label, e.speedMbps ?? null, kind, e.confidence ?? 1, now, now],
+        );
+        createdEdgeCount++;
+      }
+
+      for (const g of input.groups) {
+        const rows = await tx.query<{ id: number }>(
+          `INSERT INTO topology_groups (name, description, color, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?) RETURNING id`,
+          [g.name, g.description ?? '', g.color ?? '', now, now],
+        );
+        const groupId = Number(rows[0]?.id);
+        for (const nid of g.nodeIds ?? []) {
+          const mapped = idMap.get(Number(nid));
+          if (mapped === undefined) continue;
+          const sql =
+            tx.dialect === 'postgres'
+              ? 'INSERT INTO topology_node_groups (node_id, group_id) VALUES (?, ?) ON CONFLICT (node_id, group_id) DO NOTHING'
+              : 'INSERT OR IGNORE INTO topology_node_groups (node_id, group_id) VALUES (?, ?)';
+          await tx.execute(sql, [mapped, groupId]);
+        }
+      }
+
+      return { nodes: createdNodeIds.length, edges: createdEdgeCount, groups: input.groups.length };
+    });
+  }
+
   async createGroup(input: { name: string; description?: string; color?: string }): Promise<TopologyGroup> {
     const now = nowIso();
     const rows = await this.db.query<{ id: number }>(
@@ -603,10 +814,14 @@ export class TopologyService {
   }
 
   async assignNodeToGroup(nodeId: number, groupId: number): Promise<void> {
-    await this.db.execute(
-      'INSERT OR IGNORE INTO topology_node_groups (node_id, group_id) VALUES (?, ?)',
-      [nodeId, groupId],
-    );
+    // Portable idempotent upsert: ON CONFLICT … DO NOTHING (Postgres) vs
+    // INSERT OR IGNORE (SQLite). The PRIMARY KEY (node_id, group_id) from
+    // migration 002 backs the conflict target on both engines.
+    const sql =
+      this.db.dialect === 'postgres'
+        ? 'INSERT INTO topology_node_groups (node_id, group_id) VALUES (?, ?) ON CONFLICT (node_id, group_id) DO NOTHING'
+        : 'INSERT OR IGNORE INTO topology_node_groups (node_id, group_id) VALUES (?, ?)';
+    await this.db.execute(sql, [nodeId, groupId]);
     await this.recordHistory(nodeId, 'group.assigned', '', String(groupId));
   }
 
@@ -661,16 +876,26 @@ export class TopologyService {
 
   /** Latest monitoring summary for a device (canonical metric names). */
   async readDeviceMetrics(deviceId: number): Promise<NodeDetail['metrics']> {
+    // metrics.host_id references managed_hosts.id, not devices.id — resolve the
+    // managed host by the device's IP address (P1-1). Missing host → null.
+    const device = await this.db.queryOne<{ ip: string }>('SELECT ip FROM devices WHERE id = ?', [deviceId]);
+    if (!device || !device.ip) return null;
     const rows = await this.db.query<{ name: string; value: number; unit: string }>(
-      `SELECT name, value, unit FROM metrics
-       WHERE host_id = ? AND name IN (?, ?, ?, ?, ?, ?, ?, ?)
-       AND collected_at = (SELECT MAX(collected_at) FROM metrics WHERE host_id = ?)
+      `SELECT m.name, m.value, m.unit
+       FROM metrics m
+       JOIN managed_hosts h ON h.id = m.host_id
+       WHERE h.address = ? AND m.name IN (?, ?, ?, ?, ?, ?, ?, ?)
+       AND m.collected_at = (
+         SELECT MAX(m2.collected_at) FROM metrics m2
+         JOIN managed_hosts h2 ON h2.id = m2.host_id
+         WHERE h2.address = ?
+       )
        LIMIT 16`,
       [
-        deviceId,
+        device.ip,
         'cpu.usage_percent', 'mem.usage_percent', 'mem.used_bytes', 'mem.total_bytes',
         'net.rx_bytes_per_sec', 'net.tx_bytes_per_sec', 'uptime.seconds', 'temp.celsius',
-        deviceId,
+        device.ip,
       ],
     );
     if (rows.length === 0) return null;
@@ -711,6 +936,9 @@ export class TopologyService {
    * Returns the number of edges created/updated. Requires `snmp` options.
    */
   async discoverLinks(snmp: SnmpOptions): Promise<{ created: number; candidates: LinkCandidate[] }> {
+    // Make sure every device has a topology node first, otherwise the
+    // candidate→edge step has nothing to attach to.
+    await this.syncFromDevices();
     const devices = await this.db.query<{
       id: number; ip: string; mac: string; hostname: string; name: string;
     }>('SELECT id, ip, mac, hostname, name FROM devices WHERE ip != ? AND ip != ?', ['', '0.0.0.0']);
@@ -722,20 +950,25 @@ export class TopologyService {
     }));
     const ips = devices.map((d) => d.ip);
 
-    // LLDP neighbors for every candidate host (bounded concurrency).
+    // LLDP neighbors, FDB and the interface table for every candidate host
+    // (bounded concurrency). Interfaces are read in the same pass so they can
+    // be persisted to topology_interfaces and enrich edge speeds (P2-6).
     const neighborsByIp = new Map<string, LldpNeighbor[]>();
     const fdbByIp = new Map<string, BridgeFdbEntry[]>();
+    const interfacesByIp = new Map<string, DiscoveredInterface[]>();
     const CONCURRENCY = 8;
     let cursor = 0;
     const workers = Array.from({ length: Math.min(CONCURRENCY, ips.length || 1) }, async () => {
       while (cursor < ips.length) {
         const ip = ips[cursor++]!;
-        const [lldp, fdb] = await Promise.allSettled([
+        const [lldp, fdb, ifaces] = await Promise.allSettled([
           discoverLldpNeighbors(ip, snmp),
           discoverBridgeFdb(ip, snmp),
+          readInterfaces(ip, snmp),
         ]);
         if (lldp.status === 'fulfilled' && lldp.value.length > 0) neighborsByIp.set(ip, lldp.value);
         if (fdb.status === 'fulfilled' && fdb.value.length > 0) fdbByIp.set(ip, fdb.value);
+        if (ifaces.status === 'fulfilled' && ifaces.value.length > 0) interfacesByIp.set(ip, ifaces.value);
       }
     });
     await Promise.all(workers);
@@ -743,6 +976,14 @@ export class TopologyService {
     const lldpCandidates = matchLldpLinks(neighborsByIp, inventory);
     const macCandidates = matchMacLinks(fdbByIp, inventory);
     const candidates = mergeCandidates([...lldpCandidates, ...macCandidates]);
+
+    // Fill speedMbps from the source device's interface table (ifSpeed/
+    // ifHighSpeed already normalized by readInterfaces).
+    enrichCandidatesWithSpeeds(candidates, neighborsByIp, fdbByIp, interfacesByIp);
+
+    // Persist discovered interfaces (idempotent per node_id + name).
+    await this.upsertDiscoveredInterfaces(interfacesByIp);
+
     const created = await this.upsertDiscoveredEdges(candidates);
     if (candidates.length > 0) {
       await this.events.emit({
@@ -760,17 +1001,23 @@ export class TopologyService {
 
   /** Upsert discovered link candidates as edges (idempotent by node pair). */
   private async upsertDiscoveredEdges(candidates: LinkCandidate[]): Promise<number> {
-    const nodes = await this.db.query<{ id: number; device_id: number | null; label: string }>(
-      'SELECT id, device_id, label FROM topology_nodes',
+    // P0-3: map by device IP (via the devices table), never by Number(ip).
+    const rows = await this.db.query<{ nodeId: number; ip: string }>(
+      `SELECT tn.id AS nodeId, d.ip AS ip
+       FROM topology_nodes tn
+       JOIN devices d ON d.id = tn.device_id
+       WHERE tn.device_id IS NOT NULL AND d.ip != ''`,
     );
-    const byDevice = new Map<number, { id: number; label: string }>();
-    for (const n of nodes) if (n.device_id !== null) byDevice.set(Number(n.device_id), n);
+    const byIp = new Map<string, number>();
+    for (const r of rows) if (r.ip) byIp.set(r.ip, Number(r.nodeId));
     let created = 0;
     const now = nowIso();
     for (const c of candidates) {
-      const src = c.sourceIp ? byDevice.get(Number(c.sourceIp)) : undefined;
-      const tgt = c.targetIp ? byDevice.get(Number(c.targetIp)) : undefined;
-      if (!src || !tgt || src.id === tgt.id) continue;
+      const srcId = c.sourceIp ? byIp.get(c.sourceIp) : undefined;
+      const tgtId = c.targetIp ? byIp.get(c.targetIp) : undefined;
+      if (!srcId || !tgtId || srcId === tgtId) continue;
+      const src = { id: srcId, label: '' };
+      const tgt = { id: tgtId, label: '' };
       const existing = await this.db.queryOne<{ id: number }>(
         `SELECT id FROM topology_edges
          WHERE (source_node_id = ? AND target_node_id = ?) OR (source_node_id = ? AND target_node_id = ?)`,
@@ -780,8 +1027,8 @@ export class TopologyService {
         await this.db.execute(
           `UPDATE topology_edges SET
              kind = ?, source_interface = ?, target_interface = ?,
-             confidence = ?, updated_at = ? WHERE id = ?`,
-          [c.kind, c.sourceInterface, c.targetInterface, c.confidence, now, existing.id],
+             speed_mbps = ?, confidence = ?, updated_at = ? WHERE id = ?`,
+          [c.kind, c.sourceInterface, c.targetInterface, c.speedMbps ?? null, c.confidence, now, existing.id],
         );
         continue;
       }
@@ -789,12 +1036,69 @@ export class TopologyService {
         `INSERT INTO topology_edges
            (source_node_id, target_node_id, label, kind, source_interface, target_interface,
             speed_mbps, link_type, confidence, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, 'physical', ?, ?, ?)`,
-        [src.id, tgt.id, '', c.kind, c.sourceInterface, c.targetInterface, c.confidence, now, now],
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'physical', ?, ?, ?)`,
+        [src.id, tgt.id, '', c.kind, c.sourceInterface, c.targetInterface, c.speedMbps ?? null, c.confidence, now, now],
       );
       created++;
     }
     return created;
+  }
+
+  /**
+   * Persist discovered interfaces per device node, idempotent on
+   * (node_id, name) — the unique index from migration 003 backs the upsert.
+   */
+  private async upsertDiscoveredInterfaces(
+    interfacesByIp: Map<string, DiscoveredInterface[]>,
+  ): Promise<void> {
+    const nodes = await this.db.query<{ id: number; device_id: number | null }>(
+      'SELECT id, device_id FROM topology_nodes WHERE device_id IS NOT NULL',
+    );
+    const nodeByIp = new Map<string, number>();
+    // Resolve node → device ip in one query instead of per node.
+    const deviceRows = await this.db.query<{ id: number; ip: string }>(
+      'SELECT id, ip FROM devices WHERE ip != ?',
+      [''],
+    );
+    const ipByDevice = new Map(deviceRows.map((d) => [Number(d.id), d.ip]));
+    for (const n of nodes) {
+      const ip = n.device_id !== null ? ipByDevice.get(Number(n.device_id)) : undefined;
+      if (ip) nodeByIp.set(ip, Number(n.id));
+    }
+    if (nodeByIp.size === 0) return;
+
+    const now = nowIso();
+    const conflictSql =
+      this.db.dialect === 'postgres'
+        ? `INSERT INTO topology_interfaces
+             (node_id, name, mac, ip, speed_mbps, status, vlan_id, if_type, created_at, updated_at)
+           VALUES (?, ?, ?, '', ?, ?, NULL, ?, ?, ?)
+           ON CONFLICT (node_id, name) DO UPDATE SET
+             mac = EXCLUDED.mac, speed_mbps = EXCLUDED.speed_mbps, status = EXCLUDED.status,
+             if_type = EXCLUDED.if_type, updated_at = EXCLUDED.updated_at`
+        : `INSERT INTO topology_interfaces
+             (node_id, name, mac, ip, speed_mbps, status, vlan_id, if_type, created_at, updated_at)
+           VALUES (?, ?, ?, '', ?, ?, NULL, ?, ?, ?)
+           ON CONFLICT (node_id, name) DO UPDATE SET
+             mac = excluded.mac, speed_mbps = excluded.speed_mbps, status = excluded.status,
+             if_type = excluded.if_type, updated_at = excluded.updated_at`;
+    for (const [ip, ifaces] of interfacesByIp) {
+      const nodeId = nodeByIp.get(ip);
+      if (!nodeId) continue;
+      for (const i of ifaces) {
+        if (!i.name) continue;
+        await this.db.execute(conflictSql, [
+          nodeId,
+          i.name,
+          i.mac ?? '',
+          i.speedMbps ?? null,
+          i.status,
+          i.ifType ?? 'ethernet',
+          now,
+          now,
+        ]);
+      }
+    }
   }
 
   // ---------- internals ----------
@@ -835,6 +1139,17 @@ export class TopologyService {
     return row ? mapEdge(row) : undefined;
   }
 
+  /** Find an edge between two nodes in either direction (or undefined). */
+  async findEdgeBetween(a: number, b: number): Promise<TopologyEdge | undefined> {
+    const row = await this.db.queryOne<Record<string, unknown>>(
+      `SELECT ${EDGE_COLUMNS} FROM topology_edges
+       WHERE (source_node_id = ? AND target_node_id = ?) OR (source_node_id = ? AND target_node_id = ?)
+       LIMIT 1`,
+      [a, b, b, a],
+    );
+    return row ? mapEdge(row) : undefined;
+  }
+
   async getInterface(id: number): Promise<TopologyInterface | undefined> {
     const row = await this.db.queryOne<Record<string, unknown>>(
       'SELECT id, node_id, name, mac, ip, speed_mbps, status, vlan_id, if_type, created_at, updated_at FROM topology_interfaces WHERE id = ?',
@@ -871,6 +1186,56 @@ function mergeCandidates(candidates: LinkCandidate[]): LinkCandidate[] {
   return [...byKey.values()];
 }
 
+/**
+ * Fill candidate.speedMbps from the local interface table (P2-6).
+ * LLDP: match the local interface by lldpLocalPortId/Descr; FDB: match the
+ * FDB port number against the interface table (port → ifName is ambiguous, so
+ * prefer an exact ifIndex match when available, else the first interface whose
+ * name contains the port name).
+ */
+function enrichCandidatesWithSpeeds(
+  candidates: LinkCandidate[],
+  neighborsByIp: Map<string, LldpNeighbor[]>,
+  fdbByIp: Map<string, BridgeFdbEntry[]>,
+  interfacesByIp: Map<string, DiscoveredInterface[]>,
+): void {
+  const speedByIface = (ip: string, iface: string): number | null => {
+    if (!iface) return null;
+    const ifaces = interfacesByIp.get(ip);
+    if (!ifaces) return null;
+    const exact = ifaces.find((i) => i.name === iface || `if${i.ifIndex}` === iface || String(i.ifIndex) === iface);
+    if (exact) return exact.speedMbps;
+    const partial = ifaces.find((i) => iface.toLowerCase().includes(i.name.toLowerCase()));
+    return partial?.speedMbps ?? null;
+  };
+
+  for (const c of candidates) {
+    if (c.speedMbps !== null) continue;
+    if (c.kind === 'lldp') {
+      // The display interface is the localPortDescr; the actual interface
+      // name in IF-MIB usually matches localPortId — resolve it first.
+      let iface = c.sourceInterface;
+      const neighbors = neighborsByIp.get(c.sourceIp);
+      if (neighbors) {
+        const n = neighbors.find(
+          (x) => x.localPortDescr === c.sourceInterface || x.localPortId === c.sourceInterface,
+        );
+        if (n && n.localPortId) iface = n.localPortId;
+      }
+      c.speedMbps = speedByIface(c.sourceIp, iface);
+    } else {
+      // FDB candidate: source interface is "port N" or an ifName — try it.
+      c.speedMbps = speedByIface(c.sourceIp, c.sourceInterface);
+    }
+  }
+}
+
+/** Derive a /24 subnet label from an IPv4 address (or '' if not parseable). */
+export function deriveSubnet(ip: string): string {
+  const m = /^(\d+\.\d+\.\d+)\.\d+$/.exec(ip);
+  return m ? `${m[1]}.0/24` : '';
+}
+
 function detectSubnets(ips: string[]): SubnetInfo[] {
   const counts = new Map<string, number>();
   for (const ip of ips) {
@@ -899,6 +1264,7 @@ function mapNode(row: Record<string, unknown>): TopologyNode {
     x: Number(row.x ?? 0),
     y: Number(row.y ?? 0),
     color: String(row.color ?? ''),
+    hidden: Number(row.hidden ?? 0) === 1,
     createdAt: String(row.created_at ?? ''),
     updatedAt: String(row.updated_at ?? ''),
   };

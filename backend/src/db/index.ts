@@ -12,6 +12,8 @@
  * booleans as INTEGER 0/1 — keeping SQL identical across drivers.
  */
 export interface Db {
+  /** Dialect of the underlying engine ('postgres' | 'sqlite'). */
+  dialect: 'postgres' | 'sqlite';
   /** Run a query and return all rows. */
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   /** Run a query and return the first row, if any. */

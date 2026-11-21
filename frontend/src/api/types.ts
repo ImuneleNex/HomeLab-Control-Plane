@@ -201,6 +201,30 @@ export interface TopologySnapshot {
   updatedAt: string;
 }
 
+export interface DiscoverJob {
+  status: 'running' | 'done' | 'error';
+  jobId: string;
+  startedAt: string;
+  finishedAt: string | null;
+  lldp: number;
+  mac: number;
+  created: number;
+  error: string | null;
+}
+
+export interface DiscoverStart {
+  status: string;
+  jobId: string;
+  message: string;
+}
+
+export interface ImportResult {
+  ok: boolean;
+  nodes: number;
+  edges: number;
+  groups: number;
+}
+
 // ---------- docker ----------
 export interface DockerHost {
   id: number;

@@ -166,7 +166,7 @@ function voteVendor(vendor: string, votes: Vote[]): void {
     add('workstation', 0.3);
   } else if (/(hikvision|dahua|reolink|axis|amcrest)/.test(vendor)) {
     add('camera', 0.8);
-  } else if (/(palo alto|fortinet|checkpoint|pfSense|opnsense|sonicwall)/.test(vendor)) {
+  } else if (/(palo alto|fortinet|checkpoint|pfsense|opnsense|sonicwall)/.test(vendor)) {
     add('firewall', 0.8);
   } else if (/(microsoft|acer|asus|msi)/.test(vendor)) {
     add('workstation', 0.4);

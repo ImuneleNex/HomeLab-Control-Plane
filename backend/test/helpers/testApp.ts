@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { createSqliteDb } from '../../src/db/sqlite.js';
+import { createPostgresDb } from '../../src/db/postgres.js';
 import { runMigrations } from '../../src/db/migrations.js';
 import { createInMemoryBus, type EventBus } from '../../src/bus/eventBus.js';
 import { buildContainer } from '../../src/container.js';
@@ -10,6 +11,7 @@ export interface TestApp {
   app: FastifyInstance;
   db: Db;
   bus: EventBus;
+  driver: 'postgres' | 'sqlite';
   close(): Promise<void>;
 }
 
@@ -21,10 +23,23 @@ export interface TestUser {
   refreshToken: string;
 }
 
-/** Build a fully wired app against an in-memory SQLite database. */
+/**
+ * Build a fully wired app against Postgres when DATABASE_URL is set
+ * (CI), otherwise an in-memory SQLite database. The Postgres schema is
+ * dropped before the migrations run, so every suite starts from a clean
+ * state just like SQLite.
+ */
 export async function createTestApp(): Promise<TestApp> {
-  const db = createSqliteDb(':memory:');
-  await runMigrations(db, 'sqlite');
+  const url = process.env.DATABASE_URL;
+  const driver = url ? 'postgres' : 'sqlite';
+  const db: Db = url ? createPostgresDb(url, 10) : createSqliteDb(':memory:');
+  if (driver === 'postgres') {
+    // Drop everything (schema_migrations, tables, indexes) so migrations run
+    // from scratch on every CI job. `CASCADE` removes dependent objects too.
+    await db.execute('DROP SCHEMA IF EXISTS public CASCADE');
+    await db.execute('CREATE SCHEMA public');
+  }
+  await runMigrations(db, driver);
   const bus = createInMemoryBus();
   const ctx = await buildContainer(db, bus);
   const app = await buildApp({ db, bus, ctx });
@@ -33,6 +48,7 @@ export async function createTestApp(): Promise<TestApp> {
     app,
     db,
     bus,
+    driver,
     async close() {
       await ctx.stop();
       await app.close();

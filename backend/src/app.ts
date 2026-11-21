@@ -106,13 +106,23 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       });
     }
     const statusCode = (error as { statusCode?: number }).statusCode ?? 500;
+    const code = (error as { code?: string }).code;
     if (statusCode >= 500) {
-      logger.error({ err: error as Error, path: request.url }, 'unhandled error');
+      // Full details — including the raw DB code (e.g. 42601) — stay in the
+      // logs; the client only ever sees a generic envelope (P3-5).
+      logger.error(
+        { err: error as Error, code, path: request.url, method: request.method },
+        'unhandled error',
+      );
     }
+    // Known, safe-to-expose errors keep their human-readable message.
+    const known = statusCode < 500;
+    const requestId = request.id;
     const payload = {
-      error: (error as { code?: string }).code ?? 'error',
-      message: statusCode >= 500 ? 'internal server error' : (error as Error).message,
+      error: known ? code ?? 'error' : 'internal_error',
+      message: known ? (error as Error).message : 'Внутренняя ошибка сервера',
       statusCode,
+      requestId,
     };
     return reply.code(statusCode).send(payload);
   });

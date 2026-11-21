@@ -17,7 +17,7 @@ env:
 
 jobs:
   backend:
-    name: Backend (typecheck + tests + build)
+    name: Backend (typecheck + tests + build, SQLite)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,8 +35,39 @@ jobs:
       - name: Build
         run: npm run build --workspace backend
 
+  backend-postgres:
+    name: Backend (tests against PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: homelab_test
+          POSTGRES_USER: homelab
+          POSTGRES_PASSWORD: homelab
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U homelab -d homelab_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://homelab:homelab@localhost:5432/homelab_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Tests (Postgres)
+        run: npm test --workspace backend
+
   frontend:
-    name: Frontend (typecheck + build)
+    name: Frontend (typecheck + tests + build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -49,6 +80,8 @@ jobs:
         run: npm ci
       - name: Typecheck
         run: npm run typecheck --workspace frontend
+      - name: Tests
+        run: npm test --workspace frontend
       - name: Build
         run: npm run build --workspace frontend
 
