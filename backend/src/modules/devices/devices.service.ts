@@ -303,10 +303,23 @@ export class DevicesService {
     if (input.isManaged !== undefined) { sets.push('is_managed = ?'); params.push(input.isManaged ? 1 : 0); }
     if (input.isMonitored !== undefined) { sets.push('is_monitored = ?'); params.push(input.isMonitored ? 1 : 0); }
     if (sets.length === 0) return this.get(id);
+    const now = nowIso();
     sets.push('updated_at = ?');
-    params.push(nowIso());
+    params.push(now);
     params.push(id);
-    await this.db.execute(`UPDATE devices SET ${sets.join(', ')} WHERE id = ?`, params);
+    await this.db.transaction(async (tx) => {
+      await tx.execute(`UPDATE devices SET ${sets.join(', ')} WHERE id = ?`, params);
+      // An explicit type change from the Devices tab must be reflected on the
+      // topology node right away. The node switches to type_source='auto' so it
+      // keeps following the device on later syncs (the device is the authority
+      // after a direct Devices-tab edit).
+      if (input.deviceType !== undefined) {
+        await tx.execute(
+          `UPDATE topology_nodes SET node_type = ?, type_source = 'auto', updated_at = ? WHERE device_id = ?`,
+          [input.deviceType, now, id],
+        );
+      }
+    });
     const updated = await this.get(id);
     await this.events.emit({
       type: 'device.updated',

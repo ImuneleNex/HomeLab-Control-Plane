@@ -195,8 +195,8 @@ export class TopologyService {
   /** Ensure every device has a topology node; drop orphaned nodes and edges. */
   async syncFromDevices(): Promise<number[]> {
     return this.db.transaction(async (tx) => {
-      const devices = await tx.query<{ id: number; name: string; device_type: string }>(
-        'SELECT id, name, device_type FROM devices',
+      const devices = await tx.query<{ id: number; name: string; device_type: string; type_source: string }>(
+        'SELECT id, name, device_type, type_source FROM devices',
       );
       const existing = await tx.query<Record<string, unknown>>(
         'SELECT id, device_id, label, node_type, hidden, type_source, label_source FROM topology_nodes WHERE device_id IS NOT NULL',
@@ -235,10 +235,12 @@ export class TopologyService {
           continue;
         }
         const nodeId = Number(node.id);
-        // Refresh type/label only when the user hasn't overridden them.
+        // Refresh type/label only when the user hasn't overridden them on the
+        // node — unless the type was explicitly set on the DEVICE (Devices tab),
+        // in which case the device is the authority and the node must follow.
         const typeChanged =
           String(node.node_type ?? '') !== String(d.device_type ?? '') &&
-          String(node.type_source ?? 'auto') === 'auto';
+          (String(node.type_source ?? 'auto') === 'auto' || String(d.type_source ?? '') === 'manual');
         const labelChanged =
           String(node.label ?? '') !== String(d.name ?? '') &&
           String(node.label_source ?? 'auto') === 'auto';

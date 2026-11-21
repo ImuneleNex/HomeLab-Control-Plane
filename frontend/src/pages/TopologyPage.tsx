@@ -142,7 +142,9 @@ function TopologyInner() {
   // Live refresh on topology events over WS.
   useEffect(() => {
     const unsubscribe = subscribe((e) => {
-      if (e.type.startsWith('topology.')) void run().catch(() => {});
+      // Topology events and device edits (type changes in the Devices tab)
+      // both feed topology nodes, so refresh on either.
+      if (e.type.startsWith('topology.') || e.type === 'device.updated') void run().catch(() => {});
     });
     return unsubscribe;
   }, [subscribe, run]);
