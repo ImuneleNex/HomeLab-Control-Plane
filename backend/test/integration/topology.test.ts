@@ -176,6 +176,57 @@ describe('topology API', () => {
     expect(resyncBody.nodes.find((n) => n.id === node.id)!.nodeType).toBe('firewall');
   });
 
+  it('propagates a device type change (Devices tab) back to the topology node', async () => {
+    const devId = await createDevice('192.168.4.10', 'tv-living', 'tv');
+    const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number; deviceId: number | null }> };
+    const node = nodes.find((n) => n.deviceId === devId)!;
+    expect(node).toBeDefined();
+
+    // Change the type in the Devices tab.
+    const res = await t.app.inject({
+      method: 'PUT',
+      url: `/api/devices/${devId}`,
+      headers: headers(),
+      payload: { deviceType: 'speaker' },
+    });
+    expect(res.statusCode).toBe(200);
+
+    // The topology node must reflect the new type after a sync (GET /api/topology).
+    const resync = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    expect(resync.statusCode).toBe(200);
+    const resyncBody = JSON.parse(resync.body) as { nodes: Array<{ id: number; nodeType: string }> };
+    expect(resyncBody.nodes.find((n) => n.id === node.id)!.nodeType).toBe('speaker');
+  });
+
+  it('lets a Devices-tab change override a previously manual topology node type', async () => {
+    const devId = await createDevice('192.168.4.20', 'fw-02', 'server');
+    const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number; deviceId: number | null }> };
+    const node = nodes.find((n) => n.deviceId === devId)!;
+    expect(node).toBeDefined();
+
+    // First override the type in the topology (node becomes type_source='manual').
+    await t.app.inject({
+      method: 'PUT',
+      url: `/api/topology/nodes/${node.id}`,
+      headers: headers(),
+      payload: { nodeType: 'firewall' },
+    });
+    // Then change the type again in the Devices tab.
+    const res = await t.app.inject({
+      method: 'PUT',
+      url: `/api/devices/${devId}`,
+      headers: headers(),
+      payload: { deviceType: 'nas' },
+    });
+    expect(res.statusCode).toBe(200);
+
+    const resync = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const resyncBody = JSON.parse(resync.body) as { nodes: Array<{ id: number; nodeType: string }> };
+    expect(resyncBody.nodes.find((n) => n.id === node.id)!.nodeType).toBe('nas');
+  });
+
   it('creates and updates an edge with interfaces and speed', async () => {
     const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number }> };
