@@ -78,16 +78,42 @@ h3 { font-size: 15px; }
 .sidebar .brand .logo { color: var(--accent); }
 .sidebar nav { padding: 8px; display: flex; flex-direction: column; gap: 2px; }
 .sidebar nav a {
-  display: block;
+  display: flex;
+  align-items: center;
   padding: 8px 10px;
   border-radius: 6px;
   color: var(--text-dim);
   text-decoration: none;
+  min-width: 0;
 }
+.sidebar nav a .nav-icon { margin-right: 8px; flex-shrink: 0; }
 .sidebar nav a:hover { background: var(--bg-elev-2); color: var(--text); text-decoration: none; }
 .sidebar nav a.active { background: var(--accent-2); color: #fff; }
-.sidebar .sidebar-foot {
+
+/* Desktop sidebar collapse (icon-only rail) toggle. */
+.sidebar-collapse-wrap {
   margin-top: auto;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+}
+.sidebar-collapse {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 13px;
+  cursor: pointer;
+  min-width: 0;
+}
+.sidebar-collapse .nav-icon { margin-right: 8px; flex-shrink: 0; }
+.sidebar-collapse:hover { background: var(--bg-elev-2); color: var(--text); }
+.sidebar-collapse:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+.sidebar .sidebar-foot {
   padding: 12px 16px;
   border-top: 1px solid var(--border);
   font-size: 12px;
@@ -552,11 +578,61 @@ label { display: block; margin: 10px 0 4px; color: var(--text-dim); font-size: 1
   .sidebar nav a { padding: 12px 14px; font-size: 15px; border-radius: 8px; }
   .sidebar-foot button { min-height: 44px; }
 
+  /* The drawer always shows full labels — no icon-only collapse there. */
+  .sidebar-collapse-wrap { display: none; }
+  .sidebar .sidebar-foot { margin-top: auto; }
+
   .main {
     padding: 12px;
     padding-left: max(12px, env(safe-area-inset-left));
     padding-right: max(12px, env(safe-area-inset-right));
   }
+}
+
+/* ============================================================
+   Desktop sidebar collapse (≥1025px): icon-only rail.
+   Labels stay in the a11y tree (sr-only) + tooltip on the link.
+   ============================================================ */
+@media (min-width: 1025px) {
+  .sidebar.collapsed {
+    width: 64px;
+    transition: width 0.2s ease;
+  }
+  .sidebar.collapsed .brand {
+    padding: 18px 0;
+    justify-content: center;
+  }
+  .sidebar.collapsed .brand-text { display: none; }
+  .sidebar.collapsed nav { padding: 8px 0; }
+  .sidebar.collapsed nav a {
+    padding: 12px 0;
+    justify-content: center;
+    text-align: center;
+  }
+  .sidebar.collapsed nav a .nav-icon { margin-right: 0; font-size: 17px; }
+  .sidebar.collapsed .nav-label {
+    /* visually hidden, still readable by screen readers / AT */
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+  .sidebar.collapsed .sidebar-collapse-wrap {
+    padding: 8px 0;
+    border-top: none;
+  }
+  .sidebar.collapsed .sidebar-collapse {
+    justify-content: center;
+    padding: 12px 0;
+  }
+  .sidebar.collapsed .sidebar-collapse .nav-icon { margin-right: 0; }
+  .sidebar.collapsed .sidebar-foot { display: none; }
 }
 
 /* ============================================================

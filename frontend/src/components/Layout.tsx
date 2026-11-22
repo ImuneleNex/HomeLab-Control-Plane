@@ -28,6 +28,27 @@ export function Layout() {
   const [compact, setCompact] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 1024px)').matches : false,
   );
+  // Desktop sidebar collapse (icon-only rail). Persisted per browser; only
+  // applied on ≥1025px — the mobile drawer always shows full labels.
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('sidebar-collapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleCollapsed = useCallback(() => {
+    setCollapsed((c) => {
+      const next = !c;
+      try {
+        window.localStorage.setItem('sidebar-collapsed', next ? '1' : '0');
+      } catch {
+        /* localStorage unavailable (privacy mode) — state still works */
+      }
+      return next;
+    });
+  }, []);
   const hamburgerRef = useRef<HTMLButtonElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const mountedRef = useRef(false);
@@ -115,23 +136,41 @@ export function Layout() {
       <aside
         id="sidebar-nav"
         ref={navRef}
-        className="sidebar"
+        className={`sidebar${collapsed ? ' collapsed' : ''}`}
         aria-label="Навигация"
         role={compact && open ? 'dialog' : undefined}
         aria-modal={compact && open ? 'true' : undefined}
         aria-hidden={compact && !open ? 'true' : undefined}
       >
         <div className="brand">
-          <span className="logo">⬡</span> HomeLab CP
+          <span className="logo">⬡</span> <span className="brand-text">HomeLab CP</span>
         </div>
         <nav>
           {NAV.map((item) => (
-            <NavLink key={item.to} to={item.to} className={({ isActive }: { isActive: boolean }) => (isActive ? 'active' : '')}>
-              <span style={{ marginRight: 8 }}>{item.icon}</span>
-              {item.label}
+            <NavLink
+              key={item.to}
+              to={item.to}
+              className={({ isActive }: { isActive: boolean }) => (isActive ? 'active' : '')}
+              title={collapsed ? item.label : undefined}
+            >
+              <span className="nav-icon">{item.icon}</span>
+              <span className="nav-label">{item.label}</span>
             </NavLink>
           ))}
         </nav>
+        <div className="sidebar-collapse-wrap">
+          <button
+            type="button"
+            className="sidebar-collapse"
+            onClick={toggleCollapsed}
+            aria-expanded={!collapsed}
+            aria-controls="sidebar-nav"
+            title={collapsed ? 'Показать подписи меню' : 'Скрыть подписи, оставить иконки'}
+          >
+            <span className="nav-icon">{collapsed ? '▸' : '◂'}</span>
+            <span className="nav-label">{collapsed ? 'Развернуть' : 'Свернуть'}</span>
+          </button>
+        </div>
         <div className="sidebar-foot">
           <div>
             {user?.username} · {user?.role === 'admin' ? 'админ' : user?.role === 'operator' ? 'оператор' : 'наблюдатель'}
