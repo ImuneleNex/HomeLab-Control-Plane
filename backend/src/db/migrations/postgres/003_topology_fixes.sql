@@ -6,9 +6,9 @@
 -- 5) unique (node_id, name) on interfaces — enables upserts from discovery
 -- 6) backfill devices.subnet for legacy IPv4 rows (/24 from IP prefix)
 
-ALTER TABLE topology_nodes ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE topology_nodes ADD COLUMN type_source TEXT NOT NULL DEFAULT 'auto';
-ALTER TABLE topology_nodes ADD COLUMN label_source TEXT NOT NULL DEFAULT 'auto';
+ALTER TABLE topology_nodes ADD COLUMN IF NOT EXISTS hidden INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE topology_nodes ADD COLUMN IF NOT EXISTS type_source TEXT NOT NULL DEFAULT 'auto';
+ALTER TABLE topology_nodes ADD COLUMN IF NOT EXISTS label_source TEXT NOT NULL DEFAULT 'auto';
 
 -- Remove duplicate device-backed nodes (keep the earliest) and their edges,
 -- so the partial unique index below can be created on upgraded databases.

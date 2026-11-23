@@ -3,21 +3,21 @@
 -- interfaces, user groups and change history for the topology module.
 
 -- Devices: classification provenance and confidence
-ALTER TABLE devices ADD COLUMN model TEXT NOT NULL DEFAULT '';
-ALTER TABLE devices ADD COLUMN type_source TEXT NOT NULL DEFAULT 'unknown';
-ALTER TABLE devices ADD COLUMN type_confidence REAL NOT NULL DEFAULT 0;
-ALTER TABLE devices ADD COLUMN subnet TEXT NOT NULL DEFAULT '';
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS model TEXT NOT NULL DEFAULT '';
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS type_source TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS type_confidence REAL NOT NULL DEFAULT 0;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS subnet TEXT NOT NULL DEFAULT '';
 
 -- Normalise legacy 'phone' classification to the new 'smartphone' category.
 UPDATE devices SET device_type = 'smartphone' WHERE device_type = 'phone';
 
 -- Topology edges: physical/logical links with interfaces, speed and confidence
-ALTER TABLE topology_edges ADD COLUMN source_interface TEXT NOT NULL DEFAULT '';
-ALTER TABLE topology_edges ADD COLUMN target_interface TEXT NOT NULL DEFAULT '';
-ALTER TABLE topology_edges ADD COLUMN speed_mbps INTEGER;
-ALTER TABLE topology_edges ADD COLUMN link_type TEXT NOT NULL DEFAULT 'physical';
-ALTER TABLE topology_edges ADD COLUMN confidence REAL NOT NULL DEFAULT 0.5;
-ALTER TABLE topology_edges ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE topology_edges ADD COLUMN IF NOT EXISTS source_interface TEXT NOT NULL DEFAULT '';
+ALTER TABLE topology_edges ADD COLUMN IF NOT EXISTS target_interface TEXT NOT NULL DEFAULT '';
+ALTER TABLE topology_edges ADD COLUMN IF NOT EXISTS speed_mbps INTEGER;
+ALTER TABLE topology_edges ADD COLUMN IF NOT EXISTS link_type TEXT NOT NULL DEFAULT 'physical';
+ALTER TABLE topology_edges ADD COLUMN IF NOT EXISTS confidence REAL NOT NULL DEFAULT 0.5;
+ALTER TABLE topology_edges ADD COLUMN IF NOT EXISTS updated_at TEXT NOT NULL DEFAULT '';
 
 -- Network interfaces attached to topology nodes
 CREATE TABLE IF NOT EXISTS topology_interfaces (

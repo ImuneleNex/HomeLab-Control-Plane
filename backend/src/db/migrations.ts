@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Db } from './index.js';
@@ -11,20 +11,27 @@ interface Migration {
   version: number;
   name: string;
   sql: string;
+  /** Optional down script that reverses this migration's schema changes. */
+  down?: string;
 }
 
 function loadMigrations(driver: Driver): Migration[] {
   const dir = join(fileURLToPath(new URL('.', import.meta.url)), 'migrations', driver);
+  const downDir = join(dir, 'down');
   return readdirSync(dir)
     .filter((f) => f.endsWith('.sql'))
     .sort()
     .map((file) => {
       const match = /^(\d+)_(.+)\.sql$/.exec(file);
       if (!match) throw new Error(`Invalid migration filename: ${file}`);
+      const version = Number(match[1]);
+      const name = match[2]!;
+      const downFile = join(downDir, file);
       return {
-        version: Number(match[1]),
-        name: match[2]!,
+        version,
+        name,
         sql: readFileSync(join(dir, file), 'utf8'),
+        down: existsSync(downFile) ? readFileSync(downFile, 'utf8') : undefined,
       };
     })
     .sort((a, b) => a.version - b.version);
@@ -57,7 +64,7 @@ export async function runMigrations(db: Db, driver: Driver): Promise<string[]> {
   return run;
 }
 
-/** Roll back the most recently applied migration (best effort, per driver). */
+/** Roll back the most recently applied migration using its down script. */
 export async function rollbackLast(db: Db, driver: Driver): Promise<void> {
   const row = await db.queryOne<{ version: number; name: string }>(
     'SELECT version, name FROM schema_migrations ORDER BY version DESC LIMIT 1',
@@ -68,11 +75,18 @@ export async function rollbackLast(db: Db, driver: Driver): Promise<void> {
   }
   const migrations = loadMigrations(driver);
   const migration = migrations.find((m) => m.version === Number(row.version));
-  if (migration) {
-    // Down scripts are not maintained; dropping is destructive, so we only
-    // remove the marker. Documented in ARCHITECTURE.md.
-    logger.warn({ migration: migration.name }, 'rolling back marker only (no down script)');
+  if (migration?.down) {
+    await db.transaction(async (tx) => {
+      for (const statement of splitStatements(migration.down!)) {
+        await tx.execute(statement);
+      }
+      await tx.execute('DELETE FROM schema_migrations WHERE version = ?', [row.version]);
+    });
+    logger.info({ migration: migration.name }, 'rolled back with down script');
+    return;
   }
+  // No down script for this migration: fall back to removing the marker only.
+  logger.warn({ migration: row.name }, 'rolling back marker only (no down script)');
   await db.execute('DELETE FROM schema_migrations WHERE version = ?', [row.version]);
 }
 
