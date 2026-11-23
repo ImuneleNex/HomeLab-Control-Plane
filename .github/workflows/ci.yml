@@ -28,6 +28,8 @@ jobs:
           cache-dependency-path: package-lock.json
       - name: Install
         run: npm ci
+      - name: Declared deps resolve
+        run: npm ls fastify-plugin
       - name: Typecheck
         run: npm run typecheck --workspace backend
       - name: Tests

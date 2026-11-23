@@ -1,5 +1,5 @@
 import type { Db } from '../../db/index.js';
-import { nowIso } from '../../db/index.js';
+import { nowIso, nullSafeEq } from '../../db/index.js';
 import type { EventsService } from '../events/events.service.js';
 import { MetricsService } from '../monitoring/metrics.service.js';
 import { DevicesService } from '../devices/devices.service.js';
@@ -459,9 +459,11 @@ export class AlertsService {
   ): Promise<AlertRecord | undefined> {
     const sourceId = res.sourceId === null ? null : Number(res.sourceId);
     const now = nowIso();
+    const params: unknown[] = [rule.id, res.sourceType];
+    const srcPred = nullSafeEq(this.db.dialect, 'source_id', sourceId, params);
     const existing = await this.db.queryOne<{ id: number; status: string; first_occurred_at: string }>(
-      'SELECT id, status, first_occurred_at FROM alerts WHERE rule_id = ? AND source_type = ? AND source_id IS ? AND status IN (?, ?) ORDER BY id DESC LIMIT 1',
-      [rule.id, res.sourceType, sourceId, 'open', 'acknowledged'],
+      `SELECT id, status, first_occurred_at FROM alerts WHERE rule_id = ? AND source_type = ? AND ${srcPred} AND status IN (?, ?) ORDER BY id DESC LIMIT 1`,
+      [...params, 'open', 'acknowledged'],
     );
     if (existing) {
       // throttle updates to last_occurred_at
@@ -472,9 +474,11 @@ export class AlertsService {
       return undefined;
     }
     // Cooldown: avoid re-creating after resolution too quickly
+    const cooldownParams: unknown[] = [rule.id, res.sourceType];
+    const cooldownSrcPred = nullSafeEq(this.db.dialect, 'source_id', sourceId, cooldownParams);
     const cooldownFrom = await this.db.queryOne<{ last_occurred_at: string }>(
-      'SELECT last_occurred_at FROM alerts WHERE rule_id = ? AND source_type = ? AND source_id IS ? AND status = ? ORDER BY id DESC LIMIT 1',
-      [rule.id, res.sourceType, sourceId, 'resolved'],
+      `SELECT last_occurred_at FROM alerts WHERE rule_id = ? AND source_type = ? AND ${cooldownSrcPred} AND status = ? ORDER BY id DESC LIMIT 1`,
+      [...cooldownParams, 'resolved'],
     );
     if (cooldownFrom && Date.now() - Date.parse(cooldownFrom.last_occurred_at) < rule.cooldownSeconds * 1000) {
       return undefined;

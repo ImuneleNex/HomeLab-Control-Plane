@@ -42,3 +42,33 @@ export function tsMs(v: string | null | undefined): number | null {
   const t = Date.parse(v);
   return Number.isNaN(t) ? null : t;
 }
+
+/**
+ * Build a null-safe equality predicate, portable across sqlite and postgres.
+ *
+ * `col = ?` fails for NULL values, while `col IS ?` is invalid in PostgreSQL
+ * (only `IS NULL`/`IS NOT NULL`/`IS TRUE`/`IS DISTINCT FROM` are allowed). We
+ * branch on the dialect:
+ *
+ *   - postgres: `col IS NOT DISTINCT FROM ?`  (null-safe equality, one param)
+ *   - sqlite:   `col IS ?`                     (valid in SQLite, one param)
+ *
+ * Either form matches both NULL and non-NULL values and appends `value` once
+ * to `params`. Use this instead of hand-writing `IS ?` so predicates stay
+ * dialect-neutral. (The naive `col = ? OR (col IS NULL AND ? IS NULL)` breaks
+ * on Postgres because the second placeholder is only used in `? IS NULL`, so
+ * its type cannot be inferred.)
+ */
+export function nullSafeEq(
+  dialect: 'postgres' | 'sqlite',
+  col: string,
+  value: unknown,
+  params: unknown[],
+): string {
+  if (dialect === 'postgres') {
+    params.push(value);
+    return `${col} IS NOT DISTINCT FROM ?`;
+  }
+  params.push(value);
+  return `${col} IS ?`;
+}

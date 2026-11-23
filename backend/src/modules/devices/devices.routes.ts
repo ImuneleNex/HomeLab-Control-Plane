@@ -9,7 +9,7 @@ const deviceTypes: DeviceType[] = DEVICE_TYPES;
 
 const createSchema = z.object({
   name: z.string().min(1).max(128).optional(),
-  ip: z.string().ip({ version: 'v4' }),
+  ip: z.ipv4(),
   mac: z.string().regex(/^[0-9a-fA-F:.-]{11,17}$/).optional(),
   hostname: z.string().max(255).optional(),
   deviceType: z.enum(deviceTypes as [DeviceType, ...DeviceType[]]).optional(),
@@ -22,7 +22,7 @@ const createSchema = z.object({
 
 const updateSchema = z.object({
   name: z.string().min(1).max(128).optional(),
-  ip: z.string().ip({ version: 'v4' }).optional(),
+  ip: z.ipv4().optional(),
   mac: z.string().regex(/^[0-9a-fA-F:.-]{11,17}$/).optional(),
   hostname: z.string().max(255).optional(),
   deviceType: z.enum(deviceTypes as [DeviceType, ...DeviceType[]]).optional(),

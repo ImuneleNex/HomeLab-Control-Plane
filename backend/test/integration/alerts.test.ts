@@ -1,5 +1,8 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { createTestApp, loginAsAdmin, type TestApp, type TestUser } from '../helpers/testApp.js';
+import { nullSafeEq } from '../../src/db/index.js';
+import type { AlertsService } from '../../src/modules/alerts/alerts.service.js';
+import type { MetricsService } from '../../src/modules/monitoring/metrics.service.js';
 
 describe('alerts API', () => {
   let t: TestApp;
@@ -123,5 +126,84 @@ describe('alerts API', () => {
       headers: { authorization: `Bearer ${admin.accessToken}` },
     });
     expect(missing.statusCode).toBe(404);
+  });
+});
+
+describe('alerts upsert — null-safe source_id (Postgres regression)', () => {
+  let t: TestApp;
+  let alerts: AlertsService;
+  let metrics: MetricsService;
+
+  beforeAll(async () => {
+    t = await createTestApp();
+    alerts = (t.app as any).ctx.alerts as AlertsService;
+    metrics = (t.app as any).ctx.metrics as MetricsService;
+  });
+
+  afterAll(async () => {
+    await t.close();
+  });
+
+  it('evaluateAll creates an alert for a metric rule (non-null source_id)', async () => {
+    await metrics.ingest(1, [{ name: 'cpu.usage_percent', value: 95, unit: '%' }]);
+    const rule = await alerts.createRule({
+      name: 'CPU spike',
+      severity: 'warning',
+      condition: { type: 'metric', hostId: 1, metric: 'cpu.usage_percent', op: '>', threshold: 90 },
+      enabled: true,
+      cooldownSeconds: 0,
+    });
+
+    // sustainedFor records its start on the first pass; the alert is created
+    // only once the condition is seen as sustained on a subsequent pass.
+    await alerts.evaluateAll();
+    const created = await alerts.evaluateAll();
+    const alert = created.find((a) => a.ruleId === rule.id);
+
+    expect(alert).toBeDefined();
+    expect(alert?.sourceType).toBe('managed_host');
+    expect(alert?.sourceId).toBe(1);
+    expect(alert?.severity).toBe('warning');
+  });
+
+  it('null-safe predicate matches NULL and non-NULL source_id rows', async () => {
+    const rule = await alerts.createRule({
+      name: 'Null source rule',
+      severity: 'warning',
+      condition: { type: 'metric', hostId: 2, metric: 'cpu.usage_percent', op: '>', threshold: 90 },
+      enabled: true,
+      cooldownSeconds: 0,
+    });
+    const now = new Date().toISOString();
+
+    // Seed two resolved alerts: one with NULL source_id, one with a value.
+    await t.db.execute(
+      `INSERT INTO alerts (rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, created_at, updated_at)
+       VALUES (?, 'managed_host', NULL, 'null-src', 'warning', 'resolved', ?, ?, ?, ?)`,
+      [rule.id, now, now, now, now],
+    );
+    await t.db.execute(
+      `INSERT INTO alerts (rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, created_at, updated_at)
+       VALUES (?, 'managed_host', 42, 'num-src', 'warning', 'resolved', ?, ?, ?, ?)`,
+      [rule.id, now, now, now, now],
+    );
+
+    // NULL branch — the same cooldown predicate the service builds.
+    const nullParams: unknown[] = [rule.id, 'managed_host'];
+    const nullPred = nullSafeEq(t.driver, 'source_id', null, nullParams);
+    const nullRows = await t.db.query<{ id: number }>(
+      `SELECT id FROM alerts WHERE rule_id = ? AND source_type = ? AND ${nullPred} AND status = ? ORDER BY id DESC LIMIT 1`,
+      [...nullParams, 'resolved'],
+    );
+    expect(nullRows).toHaveLength(1);
+
+    // Non-NULL branch.
+    const numParams: unknown[] = [rule.id, 'managed_host'];
+    const numPred = nullSafeEq(t.driver, 'source_id', 42, numParams);
+    const numRows = await t.db.query<{ id: number }>(
+      `SELECT id FROM alerts WHERE rule_id = ? AND source_type = ? AND ${numPred} AND status = ? ORDER BY id DESC LIMIT 1`,
+      [...numParams, 'resolved'],
+    );
+    expect(numRows).toHaveLength(1);
   });
 });
