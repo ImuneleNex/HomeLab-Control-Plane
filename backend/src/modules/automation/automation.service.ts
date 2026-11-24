@@ -62,6 +62,8 @@ export class AutomationService {
   private unsubscribe: (() => void) | null = null;
   private interval: NodeJS.Timeout | null = null;
   private sustained = new Map<string, number>();
+  /** Last evaluation time per interval-automation id (P2.6). */
+  private intervalLastRun = new Map<number, number>();
 
   constructor(
     private db: Db,
@@ -184,6 +186,47 @@ export class AutomationService {
     }));
   }
 
+  /**
+   * P2.7: real dry-run — validates the automation structure and evaluates the
+   * condition against live data, but never executes actions or persists a run.
+   */
+  async dryRun(id: number): Promise<{ ok: boolean; conditionMet: boolean; message: string }> {
+    const automation = await this.get(id);
+    if (!automation) {
+      return { ok: false, conditionMet: false, message: 'automation not found' };
+    }
+    try {
+      validateAutomation({
+        name: automation.name,
+        description: automation.description,
+        trigger: automation.trigger,
+        condition: automation.condition,
+        actions: automation.actions,
+        enabled: automation.enabled,
+        maxExecutionsPerHour: automation.maxExecutionsPerHour,
+        cooldownSeconds: automation.cooldownSeconds,
+      });
+    } catch (err) {
+      return { ok: false, conditionMet: false, message: (err as Error).message };
+    }
+    // Evaluate the condition on a throwaway sustained-map so the dry-run does
+    // not skew the real engine's sustained-state tracking.
+    const saved = this.sustained;
+    this.sustained = new Map();
+    try {
+      const conditionMet = await this.evaluateCondition(automation, {});
+      return {
+        ok: true,
+        conditionMet,
+        message: conditionMet
+          ? 'условие выполняется — сценарий сработает'
+          : 'условие сейчас не выполняется',
+      };
+    } finally {
+      this.sustained = saved;
+    }
+  }
+
   // ---------- Engine ----------
 
   start(): void {
@@ -222,7 +265,14 @@ export class AutomationService {
 
   private async runIntervalAutomations(): Promise<void> {
     const automations = (await this.list()).filter((a) => a.enabled && a.trigger.type === 'interval');
+    const now = Date.now();
     for (const automation of automations) {
+      // P2.6: respect trigger.intervalSeconds — do not evaluate an interval
+      // automation more often than its declared interval.
+      const intervalSeconds = Number(automation.trigger.intervalSeconds ?? 60);
+      const last = this.intervalLastRun.get(automation.id);
+      if (last !== undefined && now - last < intervalSeconds * 1000) continue;
+      this.intervalLastRun.set(automation.id, now);
       await this.evaluateAndRun(automation, {});
     }
   }
@@ -471,6 +521,14 @@ function validateTrigger(trigger: Record<string, unknown>): void {
   if (!['event', 'interval'].includes(type)) {
     throw Object.assign(new Error('trigger.type must be event|interval'), { statusCode: 400 });
   }
+  // P2.6: interval triggers must declare a sane intervalSeconds (the engine
+  // honours it), previously only `type` was checked.
+  if (type === 'interval') {
+    const intervalSeconds = Number(trigger.intervalSeconds ?? 60);
+    if (!Number.isFinite(intervalSeconds) || intervalSeconds < 1 || intervalSeconds > 86400) {
+      throw Object.assign(new Error('trigger.intervalSeconds must be between 1 and 86400'), { statusCode: 400 });
+    }
+  }
 }
 
 function validateActions(actions: Array<Record<string, unknown>>): void {
@@ -484,7 +542,7 @@ function validateActions(actions: Array<Record<string, unknown>>): void {
   }
 }
 
-function compare(value: number, op: string, threshold: number): boolean {
+export function compare(value: number, op: string, threshold: number): boolean {
   switch (op) {
     case '>':
     case 'gt':
@@ -501,6 +559,10 @@ function compare(value: number, op: string, threshold: number): boolean {
     case '==':
     case 'eq':
       return value === threshold;
+    case '!=':
+    case 'neq':
+      // P2.6: documented in API.md but never implemented.
+      return value !== threshold;
     default:
       return false;
   }

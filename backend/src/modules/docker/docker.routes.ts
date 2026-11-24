@@ -41,6 +41,7 @@ const containerActionSchema = z.object({
 const logsQuery = z.object({
   tail: z.coerce.number().int().min(1).max(5000).default(200),
   since: z.coerce.number().int().optional(),
+  timestamps: z.coerce.boolean().default(false),
 });
 
 export async function dockerRoutes(app: FastifyInstance): Promise<void> {
@@ -110,7 +111,15 @@ export async function dockerRoutes(app: FastifyInstance): Promise<void> {
     const q = logsQuery.parse(request.query);
     const docker = await hosts.clientFor(params.id);
     const container = docker.getContainer(params.cid);
-    const stream = await container.logs({ stdout: true, stderr: true, tail: q.tail, timestamps: false });
+    // P2.4: `since` and `timestamps` were parsed but never forwarded to the
+    // docker API — logs could not be filtered by time.
+    const stream = await container.logs({
+      stdout: true,
+      stderr: true,
+      tail: q.tail,
+      since: q.since,
+      timestamps: q.timestamps,
+    });
     const chunks: Buffer[] = [];
     for await (const chunk of stream) {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));

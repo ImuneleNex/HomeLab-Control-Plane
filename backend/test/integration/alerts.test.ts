@@ -1,5 +1,5 @@
-import { describe, expect, it, beforeAll, afterAll } from 'vitest';
-import { createTestApp, loginAsAdmin, type TestApp, type TestUser } from '../helpers/testApp.js';
+import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest';
+import { createTestApp, ensureManagedHost, loginAsAdmin, type TestApp, type TestUser } from '../helpers/testApp.js';
 import { nullSafeEq } from '../../src/db/index.js';
 import type { AlertsService } from '../../src/modules/alerts/alerts.service.js';
 import type { MetricsService } from '../../src/modules/monitoring/metrics.service.js';
@@ -127,6 +127,61 @@ describe('alerts API', () => {
     });
     expect(missing.statusCode).toBe(404);
   });
+
+  it('acknowledges an open alert and records the actor (P2.5)', async () => {
+    // The actor's user id comes from the users API (TestUser has no id).
+    const me = await t.app.inject({
+      method: 'GET',
+      url: '/api/users',
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    expect(me.statusCode).toBe(200);
+    const users = (JSON.parse(me.body) as { users: Array<{ id: number; username: string }> }).users;
+    const adminUser = users.find((u) => u.username === 'admin');
+    expect(adminUser).toBeDefined();
+
+    // Seed an open alert directly.
+    const now = new Date().toISOString();
+    await t.db.execute(
+      `INSERT INTO alerts (rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, created_at, updated_at)
+       VALUES (NULL, 'manual', NULL, 'ack me', 'warning', 'open', ?, ?, ?, ?)`,
+      [now, now, now, now],
+    );
+    const rows = await t.db.query<{ id: number }>('SELECT id FROM alerts ORDER BY id DESC LIMIT 1');
+    const alertId = Number(rows[0]!.id);
+
+    const res = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/alerts/${alertId}/acknowledge`,
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body) as {
+      alert: { status: string; acknowledgedBy: number | null; acknowledgedAt: string | null };
+    };
+    expect(body.alert.status).toBe('acknowledged');
+    expect(body.alert.acknowledgedBy).toBe(adminUser!.id);
+    expect(body.alert.acknowledgedAt).toBeTruthy();
+  });
+
+  it('does not overwrite an acknowledged alert with a second acknowledge (P2.5)', async () => {
+    const rows = await t.db.query<{ id: number; acknowledged_at: string }>(
+      "SELECT id, acknowledged_at FROM alerts WHERE status = 'acknowledged' ORDER BY id DESC LIMIT 1",
+    );
+    expect(rows).toHaveLength(1);
+    const alertId = Number(rows[0]!.id);
+
+    const res = await t.app.inject({
+      method: 'PATCH',
+      url: `/api/alerts/${alertId}/acknowledge`,
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body) as { alert: { status: string; acknowledgedAt: string } };
+    expect(body.alert.status).toBe('acknowledged');
+    // The original acknowledgment timestamp is preserved.
+    expect(body.alert.acknowledgedAt).toBe(String(rows[0]!.acknowledged_at));
+  });
 });
 
 describe('alerts upsert — null-safe source_id (Postgres regression)', () => {
@@ -136,6 +191,9 @@ describe('alerts upsert — null-safe source_id (Postgres regression)', () => {
 
   beforeAll(async () => {
     t = await createTestApp();
+    // P2.18: metrics.host_id is FK'd to managed_hosts — seed the row the
+    // suite ingests against (host id 1).
+    await ensureManagedHost(t.db, 1);
     alerts = (t.app as any).ctx.alerts as AlertsService;
     metrics = (t.app as any).ctx.metrics as MetricsService;
   });
@@ -205,5 +263,139 @@ describe('alerts upsert — null-safe source_id (Postgres regression)', () => {
       [...numParams, 'resolved'],
     );
     expect(numRows).toHaveLength(1);
+  });
+
+  it('throttles and later records alert occurrences (P2.5)', async () => {
+    vi.useFakeTimers();
+    try {
+      await metrics.ingest(1, [{ name: 'cpu.usage_percent', value: 95, unit: '%' }]);
+      const rule = await alerts.createRule({
+        name: 'CPU throttle',
+        severity: 'warning',
+        condition: { type: 'metric', hostId: 1, metric: 'cpu.usage_percent', op: '>', threshold: 90 },
+        enabled: true,
+        cooldownSeconds: 0,
+        throttleSeconds: 60,
+      });
+
+      // sustainedFor: pass 1 records the start, pass 2 creates the alert.
+      await alerts.evaluateAll();
+      const created = await alerts.evaluateAll();
+      const alert = created.find((a) => a.ruleId === rule.id);
+      expect(alert).toBeDefined();
+      expect(alert!.occurrenceCount).toBe(1);
+      const lastAt = alert!.lastOccurredAt;
+
+      // Within the 60 s throttle window the occurrence must NOT be bumped.
+      await alerts.evaluateAll(); // sustain start
+      await alerts.evaluateAll(); // would bump, but throttled
+      const throttled = await alerts.getAlert(alert!.id);
+      expect(throttled?.occurrenceCount).toBe(1);
+      expect(throttled?.lastOccurredAt).toBe(lastAt);
+
+      // Once the window expires, the occurrence is recorded again.
+      vi.advanceTimersByTime(61_000);
+      await alerts.evaluateAll(); // sustain start
+      await alerts.evaluateAll(); // bump allowed
+      const bumped = await alerts.getAlert(alert!.id);
+      expect(bumped?.occurrenceCount).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('exposes the notification delivery log that notifyChannels writes (P2.19)', async () => {
+    const channel = await alerts.createChannel({
+      name: 'log-webhook',
+      type: 'webhook',
+      config: { url: 'http://10.0.0.9:9000/hook' },
+    });
+    const now = new Date().toISOString();
+    const alertRows = await t.db.query<{ id: number }>(
+      `INSERT INTO alerts (source_type, message, severity, status, first_occurred_at, last_occurred_at, created_at, updated_at)
+       VALUES ('manual', 'delivery test', 'warning', 'open', ?, ?, ?, ?) RETURNING id`,
+      [now, now, now, now],
+    );
+    const alertId = Number(alertRows[0]!.id);
+    // A successful delivery (sent_at set, no error)…
+    await t.db.execute(
+      `INSERT INTO notifications (alert_id, channel_id, status, sent_at) VALUES (?, ?, 'sent', ?)`,
+      [alertId, channel.id, now],
+    );
+    // …and a failed one (error text, no sent_at).
+    await t.db.execute(
+      `INSERT INTO notifications (alert_id, channel_id, status, error) VALUES (?, ?, 'failed', 'timeout')`,
+      [alertId, channel.id],
+    );
+
+    const log = await alerts.listNotifications(10, 0);
+    expect(log).toHaveLength(2);
+    expect(log[0]!.channelName).toBe('log-webhook');
+    expect(log[0]!.channelType).toBe('webhook');
+    expect(log[0]!.alertMessage).toBe('delivery test');
+    const failed = log.find((n) => n.status === 'failed');
+    expect(failed?.error).toBe('timeout');
+    expect(failed?.sentAt).toBeNull();
+  });
+});
+
+describe('notification delivery timeouts (P2.16)', () => {
+  let t: TestApp;
+  let alerts: AlertsService;
+
+  beforeAll(async () => {
+    t = await createTestApp();
+    alerts = (t.app as any).ctx.alerts as AlertsService;
+  });
+
+  afterAll(async () => {
+    await t.close();
+  });
+
+  it('passes an abort signal to webhook fetch calls', async () => {
+    const channel = await alerts.createChannel({
+      name: 'wired-webhook',
+      type: 'webhook',
+      config: { url: 'http://10.0.0.9:9000/hook' },
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      (_url: RequestInfo | URL, init?: RequestInit) => {
+        expect(init?.signal).toBeInstanceOf(AbortSignal);
+        return Promise.resolve({ ok: true } as Response);
+      },
+    );
+    try {
+      await alerts.sendToChannel(channel, { title: 't', severity: 'warning', message: 'm' });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('aborts a webhook delivery that never answers', async () => {
+    const channel = await alerts.createChannel({
+      name: 'hung-webhook',
+      type: 'webhook',
+      config: { url: 'http://10.0.0.9:9000/hook' },
+    });
+    // A fetch that never settles on its own — it rejects only when the
+    // AbortSignal fires, mirroring how node-fetch/undici propagate aborts.
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      (_url: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('The operation was aborted.', 'AbortError')),
+          );
+        }),
+    );
+    try {
+      const started = Date.now();
+      await expect(
+        alerts.sendToChannel(channel, { title: 't', severity: 'warning', message: 'm' }),
+      ).rejects.toThrow();
+      // The 5 s timeout fired — the caller was not hung forever.
+      expect(Date.now() - started).toBeGreaterThanOrEqual(4500);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

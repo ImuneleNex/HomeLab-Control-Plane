@@ -60,12 +60,6 @@ describe('device classifier', () => {
     expect(r.model).toContain('UAP');
   });
 
-  it('classifies a smartphone via mDNS service', () => {
-    const r = classifyDevice({ mdnsServices: ['_apple-mobdev2._tcp', '_companion-link._tcp'] });
-    expect(r.deviceType).toBe('smartphone');
-    expect(r.typeSource).toBe('mdns');
-  });
-
   it('classifies a camera via vendor', () => {
     const r = classifyDevice({ vendor: 'Hikvision', hostname: 'front-door-cam' });
     expect(r.deviceType).toBe('camera');
@@ -84,13 +78,6 @@ describe('device classifier', () => {
   it('classifies a laptop via hostname', () => {
     const r = classifyDevice({ vendor: 'Apple', hostname: 'macbook-pro-15' });
     expect(r.deviceType).toBe('laptop');
-  });
-
-  it('classifies an SSH server via banner', () => {
-    const r = classifyDevice({ sshBanner: 'SSH-2.0-OpenSSH_9.2p1 Debian' });
-    expect(r.deviceType).toBe('server');
-    expect(r.typeSource).toBe('ssh');
-    expect(r.os).toBe('Linux');
   });
 
   it('classifies a smart TV via hostname (not as plain iot)', () => {
@@ -118,12 +105,6 @@ describe('device classifier', () => {
     expect(r.confidence).toBeGreaterThan(0.3);
   });
 
-  it('classifies a speaker via mDNS audio service', () => {
-    const r = classifyDevice({ mdnsServices: ['_raop._tcp', '_airplay._tcp'] });
-    expect(r.deviceType).toBe('speaker');
-    expect(r.typeSource).toBe('mdns');
-  });
-
   it('returns unknown with zero confidence when no evidence', () => {
     const r = classifyDevice({});
     expect(r.deviceType).toBe('unknown');
@@ -134,5 +115,18 @@ describe('device classifier', () => {
   it('never reports confidence 1 for a single weak signal', () => {
     const r = classifyDevice({ vendor: 'Samsung' });
     expect(r.confidence).toBeLessThan(1);
+  });
+
+  it('classifies HPE (Hewlett Packard Enterprise) as a server, not a printer (P2.25)', () => {
+    // `hp` used to be a bare substring, so "HPE" matched the printer rule.
+    const r = classifyDevice({ vendor: 'HPE' });
+    expect(r.deviceType).not.toBe('printer');
+    expect(r.deviceType).toBe('server');
+    expect(r.typeSource).toBe('oui');
+  });
+
+  it('still classifies plain HP as a printer', () => {
+    const r = classifyDevice({ vendor: 'HP', sysDescr: 'HP LaserJet M404dn' });
+    expect(r.deviceType).toBe('printer');
   });
 });

@@ -221,30 +221,7 @@ export class DevicesService {
     limit?: number;
     offset?: number;
   } = {}): Promise<DeviceRecord[]> {
-    const where: string[] = [];
-    const params: unknown[] = [];
-    if (filters.status) {
-      where.push('status = ?');
-      params.push(filters.status);
-    }
-    if (filters.deviceType) {
-      where.push('device_type = ?');
-      params.push(filters.deviceType);
-    }
-    if (filters.source) {
-      where.push('source = ?');
-      params.push(filters.source);
-    }
-    if (filters.search) {
-      // Escape LIKE wildcards (% _ and the escape char itself) so a user
-      // search for "100%" matches the literal string, not everything (P1.8).
-      const like = `%${escapeLike(filters.search)}%`;
-      where.push(
-        "(name LIKE ? ESCAPE '\\' OR ip LIKE ? ESCAPE '\\' OR hostname LIKE ? ESCAPE '\\' OR mac LIKE ? ESCAPE '\\' OR vendor LIKE ? ESCAPE '\\')",
-      );
-      params.push(like, like, like, like, like);
-    }
-    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const { whereSql, params } = buildListFilter(filters);
     const limit = Math.min(filters.limit ?? 200, 500);
     const offset = filters.offset ?? 0;
     const rows = await this.db.query<Record<string, unknown>>(
@@ -255,6 +232,21 @@ export class DevicesService {
       [...params, limit, offset],
     );
     return rows.map(mapDevice);
+  }
+
+  /** Total number of devices matching the same filters (ignores pagination). */
+  async count(filters: {
+    status?: DeviceStatus;
+    deviceType?: DeviceType;
+    search?: string;
+    source?: 'discovered' | 'manual';
+  } = {}): Promise<number> {
+    const { whereSql, params } = buildListFilter(filters);
+    const row = await this.db.queryOne<{ total: number }>(
+      `SELECT COUNT(*) AS total FROM devices ${whereSql}`,
+      params,
+    );
+    return Number(row?.total ?? 0);
   }
 
   async get(id: number): Promise<DeviceRecord | undefined> {
@@ -368,42 +360,104 @@ export class DevicesService {
 
   /**
    * Watchdog: probes known device IPs periodically and emits
-   * device.online / device.offline transition events.
+   * device.online / device.offline transition events. Returns how many
+   * devices were scanned and how many changed status (P2.10).
+   *
+   * P2.11: pages through ALL devices — a single 500-device page previously
+   * skipped devices #501+ forever. Each page is swept with bounded concurrency.
+   *
+   * Keyset pagination by the immutable `id` column is required here: the loop
+   * itself mutates `status`, which is part of the ORDER BY of `list()` — with
+   * OFFSET pages, already-flipped rows shift between pages and devices can be
+   * skipped entirely. `WHERE id > ? ORDER BY id` is immune to that.
    */
-  async runWatchdog(): Promise<void> {
-    const devices = await this.list({ limit: 500 });
-    const ips = devices.filter((d) => d.ip).map((d) => d.ip);
+  async runWatchdog(): Promise<{ scanned: number; changed: number }> {
     const probe = new PingProbe(new SystemExecutor());
-    const results = await probe.sweep(ips, { timeoutMs: 1000, concurrency: 30 });
-    const now = Date.now();
-    for (const device of devices) {
-      const r = results.get(device.ip);
-      const wasOnline = device.status === 'online';
-      const isOnline = Boolean(r?.reachable);
-      const next: DeviceStatus = isOnline ? 'online' : now - (Date.parse(device.lastSeenAt ?? '0') || 0) > OFFLINE_AFTER_MS ? 'offline' : device.status;
-      if (device.status !== next) {
-        await this.db.execute(
-          'UPDATE devices SET status = ?, last_seen_at = ?, updated_at = ? WHERE id = ?',
-          [next, isOnline ? nowIso() : device.lastSeenAt, nowIso(), device.id],
-        );
-        await this.events.emit({
-          type: isOnline ? 'device.online' : 'device.offline',
-          severity: isOnline ? 'info' : 'warning',
-          sourceType: 'device',
-          sourceId: device.id,
-          message: `${device.name || device.ip} ${isOnline ? 'в сети' : 'не отвечает'}`,
-          data: { ip: device.ip, latencyMs: r?.latencyMs ?? null },
-        });
-        await this.recordStatus({ id: device.id, ip: device.ip }, next, r?.latencyMs ?? null);
-        logger.info({ device: device.name, next }, 'device status change');
+    let scanned = 0;
+    let changed = 0;
+    let afterId = 0;
+    for (;;) {
+      const rows = await this.db.query<Record<string, unknown>>(
+        `SELECT id, name, ip, mac, hostname, vendor, device_type, os, status, source,
+                is_managed, is_monitored, model, type_source, type_confidence, subnet,
+                notes, metadata, first_seen_at, last_seen_at, created_at, updated_at
+         FROM devices WHERE id > ? ORDER BY id ASC LIMIT ?`,
+        [afterId, 500],
+      );
+      const devices = rows.map(mapDevice);
+      if (devices.length === 0) break;
+      const ips = devices.filter((d) => d.ip).map((d) => d.ip);
+      const results = await probe.sweep(ips, { timeoutMs: 1000, concurrency: 30 });
+      const now = Date.now();
+      for (const device of devices) {
+        const r = results.get(device.ip);
+        const isOnline = Boolean(r?.reachable);
+        const next: DeviceStatus = isOnline
+          ? 'online'
+          : now - (Date.parse(device.lastSeenAt ?? '0') || 0) > OFFLINE_AFTER_MS
+            ? 'offline'
+            : device.status;
+        if (device.status !== next) {
+          changed++;
+          await this.db.execute(
+            'UPDATE devices SET status = ?, last_seen_at = ?, updated_at = ? WHERE id = ?',
+            [next, isOnline ? nowIso() : device.lastSeenAt, nowIso(), device.id],
+          );
+          await this.events.emit({
+            type: isOnline ? 'device.online' : 'device.offline',
+            severity: isOnline ? 'info' : 'warning',
+            sourceType: 'device',
+            sourceId: device.id,
+            message: `${device.name || device.ip} ${isOnline ? 'в сети' : 'не отвечает'}`,
+            data: { ip: device.ip, latencyMs: r?.latencyMs ?? null },
+          });
+          await this.recordStatus({ id: device.id, ip: device.ip }, next, r?.latencyMs ?? null);
+          logger.info({ device: device.name, next }, 'device status change');
+        }
       }
+      scanned += devices.length;
+      const last = devices[devices.length - 1];
+      if (last) afterId = last.id;
+      if (devices.length < 500) break;
     }
+    return { scanned, changed };
   }
 }
 
 /** Escape LIKE wildcards so user input matches literally (P1.8). */
 function escapeLike(s: string): string {
   return s.replace(/[\\%_]/g, (c) => `\\${c}`);
+}
+
+/** Build the shared WHERE clause + params for device list filters. */
+function buildListFilter(filters: {
+  status?: DeviceStatus;
+  deviceType?: DeviceType;
+  search?: string;
+  source?: 'discovered' | 'manual';
+}): { whereSql: string; params: unknown[] } {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (filters.status) {
+    where.push('status = ?');
+    params.push(filters.status);
+  }
+  if (filters.deviceType) {
+    where.push('device_type = ?');
+    params.push(filters.deviceType);
+  }
+  if (filters.source) {
+    where.push('source = ?');
+    params.push(filters.source);
+  }
+  if (filters.search) {
+    const like = `%${escapeLike(filters.search)}%`;
+    where.push(
+      "(name LIKE ? ESCAPE '\\' OR ip LIKE ? ESCAPE '\\' OR hostname LIKE ? ESCAPE '\\' OR mac LIKE ? ESCAPE '\\' OR vendor LIKE ? ESCAPE '\\')",
+    );
+    params.push(like, like, like, like, like);
+  }
+  return { whereSql: where.length ? `WHERE ${where.join(' AND ')}` : '', params };
 }
 
 function mapDevice(row: Record<string, unknown>): DeviceRecord {

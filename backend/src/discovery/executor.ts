@@ -1,6 +1,5 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { logger } from '../logger.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -37,16 +36,26 @@ export class SystemExecutor implements Executor {
   }
 }
 
-export function isAvailable(cmd: string): Promise<boolean> {
+/**
+ * P2.20: real capability probe. Runs `cmd` with no arguments and treats any
+ * numeric exit code as "available" — the binary existed and spawned (a bare
+ * `ping` prints usage and exits non-zero, which still proves availability).
+ * Only a failed spawn (ENOENT / not executable) yields `code: null`, i.e. the
+ * binary is missing. This replaces the old no-op `isAvailable` that ignored
+ * its argument, always ran `ping` and never returned a truthful answer.
+ */
+export async function isAvailable(cmd: string): Promise<boolean> {
   const exec = new SystemExecutor();
-  return exec.run(platformPingCommand(), []).then(
-    () => true,
-    () => false,
-  );
+  const res = await exec.run(cmd, []);
+  return res.code !== null;
 }
 
-function platformPingCommand(): string {
-  return process.platform === 'win32' ? 'ping' : 'ping';
+/**
+ * Platform-correct ping binary. Windows ships `ping.exe` on PATH, Linux
+ * `/bin/ping` (or `ping`) on PATH, but macOS keeps `/sbin/ping` outside the
+ * default PATH of non-root shells — the previous implementation returned
+ * `'ping'` for every platform, so the macOS capability probe would fail.
+ */
+export function platformPingCommand(): string {
+  return process.platform === 'darwin' ? '/sbin/ping' : 'ping';
 }
-
-export { logger };

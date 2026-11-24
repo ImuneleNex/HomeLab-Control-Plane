@@ -33,10 +33,9 @@ export class DeviceWatchdog {
     if (this.running) return { scanned: 0, changed: 0 };
     this.running = true;
     try {
-      const before = await this.db.query<{ id: number; status: string }>('SELECT id, status FROM devices');
-      await this.devices.runWatchdog();
-      const changed = 0; // transitions already emitted inside runWatchdog
-      return { scanned: before.length, changed };
+      // P2.10: the change count now comes from runWatchdog's real before/after
+      // comparison (status transitions) instead of a hardcoded 0.
+      return await this.devices.runWatchdog();
     } finally {
       this.running = false;
     }

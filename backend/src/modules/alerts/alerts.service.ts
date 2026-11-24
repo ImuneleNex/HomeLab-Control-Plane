@@ -34,6 +34,8 @@ export interface AlertRecord {
   status: AlertStatus;
   firstOccurredAt: string;
   lastOccurredAt: string;
+  acknowledgedAt: string | null;
+  acknowledgedBy: number | null;
   resolvedAt: string | null;
   occurrenceCount: number;
   data: Record<string, unknown>;
@@ -54,6 +56,19 @@ export interface ChannelInput {
   type: ChannelType;
   config: Record<string, unknown>;
   enabled?: boolean;
+}
+
+/** P2.19: a readable notification-delivery record (was written, never read). */
+export interface NotificationDelivery {
+  id: number;
+  alertId: number;
+  channelId: number;
+  channelName: string;
+  channelType: string;
+  status: 'sent' | 'failed';
+  error: string;
+  sentAt: string | null;
+  alertMessage: string;
 }
 
 type ConditionResult = Array<{
@@ -250,7 +265,7 @@ export class AlertsService {
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const limit = Math.min(filters.limit ?? 100, 500);
     const rows = await this.db.query<Record<string, unknown>>(
-      `SELECT id, rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, resolved_at, occurrence_count, data
+      `SELECT id, rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, acknowledged_at, acknowledged_by, resolved_at, occurrence_count, data
        FROM alerts ${whereSql} ORDER BY id DESC LIMIT ?`,
       [...params, limit],
     );
@@ -259,7 +274,7 @@ export class AlertsService {
 
   async getAlert(id: number): Promise<AlertRecord | undefined> {
     const row = await this.db.queryOne<Record<string, unknown>>(
-      `SELECT id, rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, resolved_at, occurrence_count, data
+      `SELECT id, rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, acknowledged_at, acknowledged_by, resolved_at, occurrence_count, data
        FROM alerts WHERE id = ?`,
       [id],
     );
@@ -270,7 +285,12 @@ export class AlertsService {
     const alert = await this.getAlert(id);
     if (!alert) return undefined;
     if (alert.status !== 'open') return alert;
-    await this.db.execute('UPDATE alerts SET status = ?, updated_at = ? WHERE id = ?', ['acknowledged', nowIso(), id]);
+    // P2.5: record who acknowledged the alert (byUserId was previously ignored).
+    const now = nowIso();
+    await this.db.execute(
+      'UPDATE alerts SET status = ?, acknowledged_at = ?, acknowledged_by = ?, updated_at = ? WHERE id = ?',
+      ['acknowledged', now, byUserId ?? null, now, id],
+    );
     return this.getAlert(id);
   }
 
@@ -461,12 +481,18 @@ export class AlertsService {
     const now = nowIso();
     const params: unknown[] = [rule.id, res.sourceType];
     const srcPred = nullSafeEq(this.db.dialect, 'source_id', sourceId, params);
-    const existing = await this.db.queryOne<{ id: number; status: string; first_occurred_at: string }>(
-      `SELECT id, status, first_occurred_at FROM alerts WHERE rule_id = ? AND source_type = ? AND ${srcPred} AND status IN (?, ?) ORDER BY id DESC LIMIT 1`,
+    const existing = await this.db.queryOne<{ id: number; status: string; last_occurred_at: string }>(
+      `SELECT id, status, last_occurred_at FROM alerts WHERE rule_id = ? AND source_type = ? AND ${srcPred} AND status IN (?, ?) ORDER BY id DESC LIMIT 1`,
       [...params, 'open', 'acknowledged'],
     );
     if (existing) {
-      // throttle updates to last_occurred_at
+      // P2.5: throttle last_occurred_at updates — repeated evaluations within
+      // throttleSeconds of the last recorded occurrence must not bump it
+      // (only cooldownSeconds was honoured before).
+      const throttleMs = rule.throttleSeconds * 1000;
+      if (throttleMs > 0 && Date.now() - Date.parse(existing.last_occurred_at) < throttleMs) {
+        return undefined;
+      }
       await this.db.execute(
         'UPDATE alerts SET last_occurred_at = ?, occurrence_count = occurrence_count + 1 WHERE id = ?',
         [now, existing.id],
@@ -503,6 +529,30 @@ export class AlertsService {
 
   // ---------- Notifications ----------
 
+  /** P2.19: one delivery attempt record (written by notifyChannels). */
+  async listNotifications(limit = 50, offset = 0): Promise<NotificationDelivery[]> {
+    const rows = await this.db.query<Record<string, unknown>>(
+      `SELECT n.id, n.alert_id, n.channel_id, c.name AS channel_name, c.type AS channel_type,
+              n.status, n.error, n.sent_at, a.message AS alert_message
+       FROM notifications n
+       JOIN notification_channels c ON c.id = n.channel_id
+       LEFT JOIN alerts a ON a.id = n.alert_id
+       ORDER BY n.id DESC LIMIT ? OFFSET ?`,
+      [limit, offset],
+    );
+    return rows.map((r) => ({
+      id: Number(r.id),
+      alertId: Number(r.alert_id),
+      channelId: Number(r.channel_id),
+      channelName: String(r.channel_name),
+      channelType: String(r.channel_type),
+      status: String(r.status) as 'sent' | 'failed',
+      error: String(r.error ?? ''),
+      sentAt: r.sent_at ? String(r.sent_at) : null,
+      alertMessage: r.alert_message ? String(r.alert_message) : '',
+    }));
+  }
+
   async notifyChannels(alert: { id: number; message: string; severity: AlertSeverity; data?: Record<string, unknown> }): Promise<void> {
     const channels = await this.listChannels();
     for (const channel of channels.filter((c) => c.enabled)) {
@@ -537,7 +587,8 @@ export class AlertsService {
       const chatId = String(channel.config['chatId'] ?? '');
       if (!token || !chatId) throw new Error('telegram channel missing botToken/chatId');
       const text = `⚠️ *${payload.title}*\n${payload.message}`;
-      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      // P2.16: an unresponsive Telegram API must not hang the alert pipeline.
+      const res = await notifyFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'Markdown' }),
@@ -549,7 +600,9 @@ export class AlertsService {
       const url = String(channel.config['url'] ?? '');
       const check = assertSafeUrl(url);
       if (!check.ok) throw new Error(`unsafe webhook url: ${check.reason}`);
-      const res = await fetch(url, {
+      // P2.16: same hard timeout for webhooks — a dead receiver is recorded as
+      // 'failed' instead of blocking alert evaluation forever.
+      const res = await notifyFetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ title: payload.title, severity: payload.severity, message: payload.message, data: payload.data }),
@@ -559,6 +612,13 @@ export class AlertsService {
     }
     throw new Error(`unsupported channel type: ${channel.type}`);
   }
+}
+
+/** P2.16: fetch with a bounded timeout so stuck notification targets fail fast. */
+const NOTIFY_TIMEOUT_MS = 5000;
+
+async function notifyFetch(url: string, init: RequestInit): Promise<Response> {
+  return fetch(url, { ...init, signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS) });
 }
 
 // ---------- helpers ----------
@@ -665,6 +725,8 @@ function mapAlert(row: Record<string, unknown>): AlertRecord {
     status: (row.status as AlertStatus) ?? 'open',
     firstOccurredAt: String(row.first_occurred_at ?? ''),
     lastOccurredAt: String(row.last_occurred_at ?? ''),
+    acknowledgedAt: row.acknowledged_at ? String(row.acknowledged_at) : null,
+    acknowledgedBy: row.acknowledged_by === null || row.acknowledged_by === undefined ? null : Number(row.acknowledged_by),
     resolvedAt: row.resolved_at ? String(row.resolved_at) : null,
     occurrenceCount: Number(row.occurrence_count ?? 1),
     data: safeJson(String(row.data ?? '')),

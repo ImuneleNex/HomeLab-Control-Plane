@@ -268,11 +268,9 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
 
-CREATE TABLE IF NOT EXISTS settings (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
+-- P2.19: the `settings` key-value table was never read or written by any
+-- service — removed from the baseline DDL. Stale copies in old databases are
+-- harmless and get dropped by 001/down on a full rollback.
 
 CREATE TABLE IF NOT EXISTS discovery_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

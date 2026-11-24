@@ -49,15 +49,24 @@ export async function runMigrations(db: Db, driver: Driver): Promise<string[]> {
   const run = [];
   for (const m of migrations) {
     if (appliedVersions.has(m.version)) continue;
-    await db.transaction(async (tx) => {
-      for (const statement of splitStatements(m.sql)) {
-        await tx.execute(statement);
-      }
-      await tx.execute(
-        'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
-        [m.version, m.name, nowIso()],
-      );
-    });
+    // P2.18: SQLite table rebuilds (adding FKs to existing tables) must run
+    // with foreign key checks disabled — the pragma is a no-op inside the
+    // transaction, so such migrations opt out via a `-- fk:off` header.
+    const fkOff = driver === 'sqlite' && /^--\s*fk:off\b/m.test(m.sql);
+    if (fkOff) await db.execute('PRAGMA foreign_keys = OFF');
+    try {
+      await db.transaction(async (tx) => {
+        for (const statement of splitStatements(m.sql)) {
+          await tx.execute(statement);
+        }
+        await tx.execute(
+          'INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)',
+          [m.version, m.name, nowIso()],
+        );
+      });
+    } finally {
+      if (fkOff) await db.execute('PRAGMA foreign_keys = ON');
+    }
     run.push(`${m.version}_${m.name}`);
     logger.info({ migration: `${m.version}_${m.name}` }, 'applied migration');
   }
@@ -76,12 +85,18 @@ export async function rollbackLast(db: Db, driver: Driver): Promise<void> {
   const migrations = loadMigrations(driver);
   const migration = migrations.find((m) => m.version === Number(row.version));
   if (migration?.down) {
-    await db.transaction(async (tx) => {
-      for (const statement of splitStatements(migration.down!)) {
-        await tx.execute(statement);
-      }
-      await tx.execute('DELETE FROM schema_migrations WHERE version = ?', [row.version]);
-    });
+    const fkOff = driver === 'sqlite' && /^--\s*fk:off\b/m.test(migration.down);
+    if (fkOff) await db.execute('PRAGMA foreign_keys = OFF');
+    try {
+      await db.transaction(async (tx) => {
+        for (const statement of splitStatements(migration.down!)) {
+          await tx.execute(statement);
+        }
+        await tx.execute('DELETE FROM schema_migrations WHERE version = ?', [row.version]);
+      });
+    } finally {
+      if (fkOff) await db.execute('PRAGMA foreign_keys = ON');
+    }
     logger.info({ migration: migration.name }, 'rolled back with down script');
     return;
   }

@@ -44,13 +44,28 @@ const listQuery = z.object({
   offset: z.coerce.number().int().min(0).optional(),
 });
 
+/** P2.18: UNIQUE(devices.ip) turns a duplicate create into a DB error — map
+ * it to a clean 409 instead of leaking a 500. */
+function isUniqueIpViolation(err: unknown): boolean {
+  const e = err as { code?: string; message?: string };
+  const msg = e.message ?? '';
+  return (
+    e.code === '23505' ||
+    e.code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+    /UNIQUE constraint failed: devices\.ip/i.test(msg) ||
+    /duplicate key value violates unique constraint "uq_devices_ip"/i.test(msg)
+  );
+}
+
 export async function deviceRoutes(app: FastifyInstance): Promise<void> {
   const devices = new DevicesService(app.db, app.ctx.events);
 
   app.get('/api/devices', { preHandler: app.requirePerm('devices:read') }, async (request, reply) => {
     const q = listQuery.parse(request.query);
     const list = await devices.list(q);
-    const total = list.length;
+    // P2.1: total is the real match count for the filters (ignores pagination),
+    // not the size of the current page.
+    const total = await devices.count(q);
     return reply.send({ devices: list, total });
   });
 
@@ -63,7 +78,15 @@ export async function deviceRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/devices', { preHandler: app.requirePerm('devices:write') }, async (request, reply) => {
     const body = createSchema.parse(request.body);
-    const device = await devices.create(body, authUser(request).id);
+    let device: Awaited<ReturnType<typeof devices.create>>;
+    try {
+      device = await devices.create(body, authUser(request).id);
+    } catch (err) {
+      if (isUniqueIpViolation(err)) {
+        return reply.code(409).send({ error: 'conflict', message: 'устройство с таким IP уже существует' });
+      }
+      throw err;
+    }
     await auditRequest(app, request, 'devices.create', 'device', device.id, { ip: device.ip });
     return reply.code(201).send({ device });
   });
@@ -71,7 +94,15 @@ export async function deviceRoutes(app: FastifyInstance): Promise<void> {
   app.put('/api/devices/:id', { preHandler: app.requirePerm('devices:write') }, async (request, reply) => {
     const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
     const body = updateSchema.parse(request.body);
-    const device = await devices.update(params.id, body, authUser(request).id);
+    let device: Awaited<ReturnType<typeof devices.update>>;
+    try {
+      device = await devices.update(params.id, body, authUser(request).id);
+    } catch (err) {
+      if (isUniqueIpViolation(err)) {
+        return reply.code(409).send({ error: 'conflict', message: 'устройство с таким IP уже существует' });
+      }
+      throw err;
+    }
     if (!device) return reply.code(404).send({ error: 'device not found' });
     await auditRequest(app, request, 'devices.update', 'device', device.id, body);
     return reply.send({ device });

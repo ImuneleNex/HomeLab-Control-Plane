@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { getConfig } from '../config.js';
 import { logger } from '../logger.js';
 
@@ -20,7 +21,12 @@ export interface DomainEvent {
  * multiple backend instances share events.
  */
 export interface EventBus {
-  publish(event: Omit<DomainEvent, 'id' | 'createdAt'> & { createdAt?: string }): void;
+  /**
+   * P2.30: an optional `id` may be supplied by the caller. When present it is
+   * preserved end-to-end — the Redis bus relies on this to ship the SAME id
+   * locally and over the wire (previously two different ids were generated).
+   */
+  publish(event: Omit<DomainEvent, 'createdAt'> & { createdAt?: string }): void;
   subscribe(fn: (event: DomainEvent) => void): () => void;
   close(): Promise<void>;
 }
@@ -32,7 +38,9 @@ class InMemoryBus implements EventBus {
   publish(event: Parameters<EventBus['publish']>[0]): void {
     const full: DomainEvent = {
       ...event,
-      id: `${Date.now().toString(36)}-${(this.seq++).toString(36)}`,
+      // P2.30: keep a caller-supplied id (the Redis bus generates one and
+      // passes it through) — only mint a fresh id when none is given.
+      id: event.id ?? `${Date.now().toString(36)}-${(this.seq++).toString(36)}`,
       createdAt: event.createdAt ?? new Date().toISOString(),
     };
     this.emitter.emit('event', full);
@@ -71,11 +79,17 @@ class RedisBus implements EventBus {
   }
 
   publish(event: Parameters<EventBus['publish']>[0]): void {
-    this.local.publish(event);
+    // P2.30: mint ONE id per event (UUID — unique across instances) and ship
+    // the same full event locally and over Redis. Receivers keep the id they
+    // receive (InMemoryBus.publish preserves a supplied id), so every instance
+    // agrees on the id. Previously the local bus minted its own id and the
+    // Redis payload carried a different one (receivers minted yet another).
     const full: DomainEvent = {
       ...event,
+      id: event.id ?? randomUUID(),
       createdAt: event.createdAt ?? new Date().toISOString(),
     };
+    this.local.publish(full);
     this.pub?.publish(this.channel, JSON.stringify(full)).catch(() => undefined);
   }
 

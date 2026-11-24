@@ -3,10 +3,45 @@ import type { Db } from './index.js';
 
 const { Pool } = pg;
 
-/** Rewrite `?` placeholders to `$1..$n` for PostgreSQL. */
+/**
+ * Rewrite `?` placeholders to `$1..$n` for PostgreSQL.
+ *
+ * P2.29: a naive `replace(/\?/g, …)` also rewrote `?` characters inside
+ * single-quoted string literals (e.g. a URL containing `?`) and broke the
+ * query. The rewrite now scans char-by-char and skips literals, including
+ * SQL's doubled-quote escape (`''` inside a literal).
+ */
 export function toPgSql(sql: string): string {
   let i = 0;
-  return sql.replace(/\?/g, () => `$${++i}`);
+  let out = '';
+  let inString = false;
+  for (let j = 0; j < sql.length; j++) {
+    const ch = sql[j]!;
+    if (inString) {
+      out += ch;
+      if (ch === "'") {
+        if (sql[j + 1] === "'") {
+          // Escaped quote inside the literal — consume the second quote too.
+          out += sql[j + 1]!;
+          j++;
+        } else {
+          inString = false;
+        }
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '?') {
+      out += `$${++i}`;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
 }
 
 export interface PostgresOptions {

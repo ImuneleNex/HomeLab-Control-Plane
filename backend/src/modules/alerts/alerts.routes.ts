@@ -111,6 +111,17 @@ export async function alertRoutes(app: FastifyInstance): Promise<void> {
     return reply.send({ alerts: await alerts.listAlerts(q) });
   });
 
+  // ---- Notification delivery log (P2.19) ----
+  app.get('/api/alerts/notifications', { preHandler: app.requirePerm('alerts:read') }, async (request, reply) => {
+    const q = z
+      .object({
+        limit: z.coerce.number().int().min(1).max(500).default(50),
+        offset: z.coerce.number().int().min(0).default(0),
+      })
+      .parse(request.query);
+    return reply.send({ notifications: await alerts.listNotifications(q.limit, q.offset) });
+  });
+
   app.get('/api/alerts/:id', { preHandler: app.requirePerm('alerts:read') }, async (request, reply) => {
     const params = idParam.parse(request.params);
     const alert = await alerts.getAlert(params.id);

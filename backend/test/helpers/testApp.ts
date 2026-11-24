@@ -93,6 +93,21 @@ export async function registerUser(
   return { username, password, role, accessToken: body.accessToken, refreshToken: body.refreshToken };
 }
 
+/**
+ * P2.18: ensure a managed_hosts row with the given id exists. Since migration
+ * 006, metrics/storage rows are FK'd to managed_hosts — suites that ingest
+ * samples for a hardcoded host id must seed the parent row first.
+ */
+export async function ensureManagedHost(db: Db, id = 1): Promise<void> {
+  const existing = await db.queryOne<{ id: number }>('SELECT id FROM managed_hosts WHERE id = ?', [id]);
+  if (existing) return;
+  const now = new Date().toISOString();
+  await db.execute(
+    `INSERT INTO managed_hosts (id, name, address, host_type, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+    [id, `test-host-${id}`, '127.0.0.1', 'agent', now, now],
+  );
+}
+
 /** Login as the seeded admin account (created lazily). */
 export async function loginAsAdmin(app: FastifyInstance): Promise<TestUser> {
   const { ensureAdminUser } = await import('../../src/modules/auth/auth.service.js');

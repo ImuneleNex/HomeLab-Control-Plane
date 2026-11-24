@@ -75,4 +75,15 @@ describe('config security defaults (P1.6)', () => {
     expect(cfg.NODE_ENV).toBe('production');
     expect(cfg.ADMIN_PASSWORD).toBe('prod-strong-pass-123');
   });
+
+  it('accepts SNMP_COMMUNITY as an optional field (P2.14)', async () => {
+    const withCommunity = (await loadConfig({ SNMP_COMMUNITY: 'public' })) as { SNMP_COMMUNITY?: string };
+    expect(withCommunity.SNMP_COMMUNITY).toBe('public');
+
+    // The previous case leaked 'public' into process.env — the schema must
+    // treat a missing variable as undefined, so clear it explicitly.
+    delete process.env.SNMP_COMMUNITY;
+    const without = (await loadConfig({})) as { SNMP_COMMUNITY?: string };
+    expect(without.SNMP_COMMUNITY).toBeUndefined();
+  });
 });

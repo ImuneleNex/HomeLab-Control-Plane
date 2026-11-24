@@ -36,7 +36,7 @@ export function AutomationPage() {
   async function test(a: Automation) {
     try {
       const res = await api.testAutomation(a.id);
-      toast.ok(res.message);
+      toast.ok(`${res.message}${res.conditionMet ? ' ✅' : ''}`);
     } catch (err) {
       toast.err(err instanceof Error ? err.message : 'Ошибка');
     }

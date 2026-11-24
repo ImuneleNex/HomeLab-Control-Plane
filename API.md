@@ -45,10 +45,10 @@
 |---|---|---|
 | GET | `/api/devices?status=&deviceType=&source=&search=&limit=&offset=` | список `{devices, total}` |
 | GET | `/api/devices/:id` | одно устройство `{device}` |
-| POST | `/api/devices` | создать (имя/ip/mac/deviceType/os/notes/isManaged/isMonitored; модель/тип классифицируются автоматически) → 201 `{device}` |
-| PUT | `/api/devices/:id` | обновить `{device}` |
+| POST | `/api/devices` | создать (имя/ip/mac/deviceType/os/notes/isManaged/isMonitored; модель/тип классифицируются автоматически) → 201 `{device}`; IP должен быть уникальным — дубликат → 409 `{error, message}` (P2.18) |
+| PUT | `/api/devices/:id` | обновить `{device}`; смена IP на уже занятый → 409 `{error, message}` (P2.18) |
 
-Поля классификации в ответе: `model`, `typeSource` (oui/hostname/snmp_sysdescr/snmp_sysobjectid/http/ssh/mdns/manual/unknown), `typeConfidence` (0..1), `subnet`.
+Поля классификации в ответе: `model`, `typeSource` (oui/hostname/snmp_sysdescr/snmp_sysobjectid/manual/unknown — http/ssh/mdns удалены в P2.26, т.к. сигналы не собираются), `typeConfidence` (0..1), `subnet`.
 Категории: `router | switch | firewall | server | nas | workstation | laptop | smartphone | printer | ap | iot | camera | vm | unknown`.
 | DELETE | `/api/devices/:id` | удалить `{ok}` |
 | POST | `/api/devices/:id/refresh` | перепроверить статус `{device}` |
@@ -93,8 +93,8 @@
 |---|---|---|
 | GET | `/api/topology` | снапшот `{nodes, edges, groups, subnets, updatedAt}` (синхронизирует узлы с устройствами) |
 | GET | `/api/topology/nodes/:id` | детали узла: `{node, interfaces, connections, history, metrics}` (метрики — только для узлов с устройством) |
-| POST | `/api/topology/nodes` | создать узел `{deviceId?, label, nodeType?, x?, y?, color?}` → 201 `{node}` |
-| PUT | `/api/topology/nodes/:id` | обновить `{label?, nodeType?, x?, y?, color?}` → `{node}` |
+| POST | `/api/topology/nodes` | создать узел `{deviceId?, label, nodeType?, x?, y?, color?}` → 201 `{node}`; `nodeType` — enum: 16 категорий устройств (`router`…`unknown`) + `device` (дефолт ручных узлов), иначе 400 (P2.31) |
+| PUT | `/api/topology/nodes/:id` | обновить `{label?, nodeType?, x?, y?, color?}` → `{node}`; `nodeType` — тот же enum |
 | DELETE | `/api/topology/nodes/:id` | удалить узел и связанные рёбра → `{ok}` |
 | POST | `/api/topology/edges` | создать ребро `{sourceNodeId, targetNodeId, label?, sourceInterface?, targetInterface?, speedMbps?, linkType? ('physical'|'logical'), confidence?}` → 201 `{edge}` |
 | PUT | `/api/topology/edges/:id` | обновить ребро (те же поля, что в POST) → `{edge}` |
@@ -192,6 +192,7 @@ laptop | smartphone | printer | ap | iot | camera | vm | unknown`. Тип реб
 | DELETE | `/api/alerts/channels/:id` | alerts:manage | `{ok}` |
 | POST | `/api/alerts/channels/:id/test` | alerts:manage | тестовое уведомление |
 | GET | `/api/alerts?status=&severity=&limit=` | alerts:read | `{alerts}` |
+| GET | `/api/alerts/notifications?limit=&offset=` | alerts:read | `{notifications}` — журнал доставки (канал, статус sent/failed, ошибка) (P2.19) |
 | GET | `/api/alerts/:id` | alerts:read | `{alert}` |
 | PATCH | `/api/alerts/:id/acknowledge` | alerts:ack | подтвердить |
 | PATCH | `/api/alerts/:id/resolve` | alerts:ack | решить |
@@ -208,7 +209,7 @@ laptop | smartphone | printer | ap | iot | camera | vm | unknown`. Тип реб
 | PUT | `/api/automations/:id` | automation:manage | обновление |
 | DELETE | `/api/automations/:id` | automation:manage | `{ok}` |
 | GET | `/api/automations/runs?automationId=&limit=` | automation:read | `{runs}` |
-| POST | `/api/automations/:id/test` | automation:manage | проверка структуры (dry-run) |
+| POST | `/api/automations/:id/test` | automation:manage | dry-run: валидация структуры + оценка условия по живым данным без выполнения действий (`{ok, conditionMet, message}`) |
 
 Типы действий: `notify`, `create_alert`, `docker_restart`, `docker_start`,
 `docker_stop`, `webhook`.

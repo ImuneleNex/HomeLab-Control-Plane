@@ -1,4 +1,8 @@
 import type { FastifyInstance } from 'fastify';
+import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getConfig } from '../../config.js';
 
 export async function systemRoutes(app: FastifyInstance): Promise<void> {
@@ -31,6 +35,7 @@ export async function systemRoutes(app: FastifyInstance): Promise<void> {
     return {
       name: cfg.APP_NAME,
       version: pkgVersion(),
+      revision: gitRevision(),
       node: process.version,
       platform: process.platform,
       arch: process.arch,
@@ -41,12 +46,13 @@ export async function systemRoutes(app: FastifyInstance): Promise<void> {
   });
 
   app.get('/api/system/capabilities', { preHandler: app.requirePerm('system:read') }, async () => {
+    const cfg = getConfig();
     return {
       discovery: {
         ping: true,
         arp: true,
         reverseDns: true,
-        snmp: Boolean(process.env.SNMP_COMMUNITY),
+        snmp: Boolean(cfg.SNMP_COMMUNITY),
       },
       docker: true,
       monitoring: { agent: true, nodeExporter: true },
@@ -56,7 +62,54 @@ export async function systemRoutes(app: FastifyInstance): Promise<void> {
   });
 }
 
+/**
+ * P2.13: real package version + git revision, read once at module load.
+ * package.json is located by walking up from this file (works in both the
+ * `src/` and the compiled `dist/` tree). Git is best-effort: not every
+ * deployment ships a .git directory.
+ */
+const PKG_VERSION = readPkgVersion();
+const GIT_REVISION = readGitRevision();
+
 function pkgVersion(): string {
-  return '1.0.0';
+  return PKG_VERSION;
+}
+
+function gitRevision(): string {
+  return GIT_REVISION;
+}
+
+function findPackageJsonVersion(): string {
+  let dir = dirname(fileURLToPath(import.meta.url));
+  for (let depth = 0; depth < 6; depth++) {
+    try {
+      const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { version?: string };
+      if (typeof pkg.version === 'string') return pkg.version;
+    } catch {
+      // not this directory — keep walking up
+    }
+    dir = join(dir, '..');
+  }
+  return '0.0.0';
+}
+
+function readPkgVersion(): string {
+  try {
+    return findPackageJsonVersion();
+  } catch {
+    return '0.0.0';
+  }
+}
+
+function readGitRevision(): string {
+  try {
+    return execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }).trim();
+  } catch {
+    return '';
+  }
 }
 

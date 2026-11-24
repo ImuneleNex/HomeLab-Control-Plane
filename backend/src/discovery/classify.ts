@@ -5,8 +5,10 @@ import type { DeviceType } from './types.js';
  * classification with a documented provenance (`typeSource`) and a numeric
  * confidence level, so guesses are never presented as facts.
  *
- * Signals: MAC OUI vendor, DNS/mDNS hostname, SNMP sysDescr / sysObjectID,
- * HTTP `Server` header, SSH banner and mDNS service types.
+ * Signals actually collected by the scanner (P2.26): MAC OUI vendor, DNS
+ * hostname, SNMP sysDescr and sysObjectID. HTTP `Server` headers, SSH
+ * banners and mDNS service types were voted on but never collected — the
+ * dead vote functions were removed; see ARCHITECTURE.md for the real set.
  */
 
 export const DEVICE_TYPES: DeviceType[] = [
@@ -34,9 +36,6 @@ export type ClassificationSource =
   | 'reverse_dns'
   | 'snmp_sysdescr'
   | 'snmp_sysobjectid'
-  | 'http'
-  | 'ssh'
-  | 'mdns'
   | 'dhcp'
   | 'manual'
   | 'unknown';
@@ -50,12 +49,6 @@ export interface ClassificationInput {
   sysDescr?: string;
   /** SNMP sysObjectID.0 — vendor/device OID. */
   sysObjectID?: string;
-  /** HTTP `Server` response header. */
-  httpServer?: string;
-  /** SSH banner, e.g. `SSH-2.0-OpenSSH_9.2p1`. */
-  sshBanner?: string;
-  /** mDNS service types, e.g. `['_ipp._tcp','_printer._tcp']`. */
-  mdnsServices?: string[];
 }
 
 export interface ClassificationResult {
@@ -91,17 +84,11 @@ export function classifyDevice(input: ClassificationInput): ClassificationResult
   const hostname = (input.hostname ?? '').trim().toLowerCase();
   const sysDescr = (input.sysDescr ?? '').trim().toLowerCase();
   const sysObjectID = (input.sysObjectID ?? '').trim().toLowerCase();
-  const http = (input.httpServer ?? '').trim().toLowerCase();
-  const ssh = (input.sshBanner ?? '').trim().toLowerCase();
-  const mdns = (input.mdnsServices ?? []).map((s) => s.toLowerCase());
 
   voteVendor(vendor, votes);
   voteHostname(hostname, votes);
   voteSysDescr(sysDescr, votes);
   voteSysObjectID(sysObjectID, votes);
-  voteHttp(http, votes);
-  voteSsh(ssh, votes);
-  voteMdns(mdns, votes);
 
   if (votes.length === 0) return UNKNOWN;
 
@@ -131,7 +118,7 @@ export function classifyDevice(input: ClassificationInput): ClassificationResult
     deviceType: best,
     typeSource: source,
     confidence: round2(confidence),
-    model: extractModel(input.sysDescr ?? '', input.httpServer ?? ''),
+    model: extractModel(input.sysDescr ?? ''),
     os: inferOsFromSignals(input),
     vendor: input.vendor ?? '',
   };
@@ -153,7 +140,11 @@ function voteVendor(vendor: string, votes: Vote[]): void {
     add('workstation', 0.3);
   } else if (/(samsung|xiaomi|huawei|google|oneplus|motorola|nokia|pixel)/.test(vendor)) {
     add('smartphone', 0.6);
-  } else if (/(epson|lexmark|brother|canon|oki|hp)/.test(vendor)) {
+  } else if (/(epson|lexmark|brother|canon|oki|\bhp\b)/.test(vendor) && !/(\bhpe\b|hp enterprise)/.test(vendor)) {
+    // P2.25: `hp` as a bare substring matched "HPE" (Hewlett Packard
+    // Enterprise) and misclassified servers as printers. `\bhp\b` requires
+    // word boundaries, so "hpe" no longer matches; an explicit exclusion
+    // covers "HP Enterprise" spellings too.
     add('printer', 0.8);
   } else if (/(espressif|itead|sonoff|arduino|tuya|zigbee|wemo|tplink|belkin)/.test(vendor)) {
     add('iot', 0.8);
@@ -304,59 +295,9 @@ function voteSysObjectID(oid: string, votes: Vote[]): void {
   }
 }
 
-/** HTTP `Server` header → category votes. */
-function voteHttp(header: string, votes: Vote[]): void {
-  if (!header) return;
-  const add = (type: DeviceType, weight: number) =>
-    votes.push({ type, weight, source: 'http' });
-  if (/(synology|diskstation)/.test(header)) add('nas', 0.9);
-  else if (/(mikrotik|routeros)/.test(header)) add('router', 0.9);
-  else if (/(unifi|ubiquiti)/.test(header)) add('ap', 0.8);
-  else if (/(nginx|apache|caddy|lighttpd)/.test(header)) add('server', 0.7);
-  else if (/(epson|brother|lexmark|canon|hp)/.test(header)) add('printer', 0.9);
-  else if (/(hikvision|dahua|axis)/.test(header)) add('camera', 0.9);
-  else if (/(pfsense|opnsense|fortinet|sonicwall)/.test(header)) add('firewall', 0.9);
-  else if (/(tizen|webos|roku|chromecast|firetv|appletv|androidtv)/.test(header)) add('tv', 0.9);
-  else if (/(homepod|alexa|sonos|airplay)/.test(header)) add('speaker', 0.8);
-  else if (/(android|iphone|ios)/.test(header)) add('smartphone', 0.9);
-}
-
-/** SSH banner → category votes. */
-function voteSsh(banner: string, votes: Vote[]): void {
-  if (!banner) return;
-  const add = (type: DeviceType, weight: number) =>
-    votes.push({ type, weight, source: 'ssh' });
-  if (/(openssh|dropbear|sshd)/.test(banner)) {
-    add('server', 0.5);
-    add('workstation', 0.5);
-  } else if (/(cisco)/.test(banner)) {
-    add('router', 0.7);
-    add('switch', 0.3);
-  } else if (/(mikrotik)/.test(banner)) add('router', 0.9);
-  else if (/(ubiquiti|unifi)/.test(banner)) add('ap', 0.8);
-  else if (/(synology|qnap)/.test(banner)) add('nas', 0.9);
-  else if (/(busybox)/.test(banner)) add('iot', 0.7); // embedded Linux
-}
-
-/** mDNS service types → category votes. */
-function voteMdns(services: string[], votes: Vote[]): void {
-  if (services.length === 0) return;
-  const add = (type: DeviceType, weight: number) =>
-    votes.push({ type, weight, source: 'mdns' });
-  const s = services.join(' ');
-  if (/_ipp|_printer/.test(s)) add('printer', 0.9);
-  if (/_apple-mobdev|_companion-link/.test(s)) add('smartphone', 0.7);
-  if (/_raop|_music/.test(s)) add('speaker', 0.7);
-  if (/_googlecast|_hap|_airplay|_rsp/.test(s)) add('iot', 0.6);
-  if (/_smb|_afp|_nfs/.test(s)) add('nas', 0.5);
-  if (/_ssh/.test(s)) add('server', 0.5);
-  if (/_workstation|_adisk/.test(s)) add('workstation', 0.6);
-  if (/_device-info|_companion/.test(s)) add('iot', 0.5);
-}
-
-/** Extract a model string from sysDescr / HTTP header. */
-function extractModel(sysDescr: string, httpServer: string): string {
-  const both = `${sysDescr} ${httpServer}`;
+/** Extract a model string from sysDescr. */
+function extractModel(sysDescr: string): string {
+  const both = sysDescr;
   // Cisco: "... C2960X Software (C2960X-UNIVERSALK9-M) ..."
   // A hyphen before the model (e.g. EPSON WF-C5790) is NOT a Cisco model,
   // so exclude it with a negative lookbehind.
@@ -391,11 +332,9 @@ function extractModel(sysDescr: string, httpServer: string): string {
   return '';
 }
 
-/** OS inference across all available signals. */
+/** OS inference across the collected signals (P2.26: ssh/http branches removed). */
 function inferOsFromSignals(input: ClassificationInput): string {
   const sys = (input.sysDescr ?? '').toLowerCase();
-  const ssh = (input.sshBanner ?? '').toLowerCase();
-  const http = (input.httpServer ?? '').toLowerCase();
   const vendor = (input.vendor ?? '').toLowerCase();
   if (/(cisco ios|ios xe|ios xr|nx-os)/.test(sys)) return 'Cisco IOS';
   if (/(routeros)/.test(sys)) return 'RouterOS';
@@ -408,8 +347,6 @@ function inferOsFromSignals(input: ClassificationInput): string {
   if (/(android)/.test(sys)) return 'Android';
   if (/(freebsd)/.test(sys)) return 'FreeBSD';
   if (/(netbsd|openbsd)/.test(sys)) return 'BSD';
-  if (/(openssh|sshd)/.test(ssh)) return 'Linux';
-  if (/(synology|diskstation)/.test(http)) return 'Synology DSM';
   if (/(pfsense|opnsense)/.test(sys)) return 'FreeBSD';
   if (/(mikrotik)/.test(vendor)) return 'RouterOS';
   if (/(apple)/.test(vendor)) return 'macOS';

@@ -58,6 +58,13 @@
 | `system` | статус/инфо/возможности (для страницы «Система») |
 | `agent` | ingest-эндпоинты агента (`/api/agent/metrics`, `/events`, `/config`) |
 
+**Реальные сигналы классификации устройств (P2.26):** классификатор
+(`discovery/classify.ts`) оперирует только сигналами, которые сканер реально
+собирает — MAC OUI vendor, DNS hostname, SNMP `sysDescr`/`sysObjectID`.
+HTTP `Server`-заголовки, SSH-баннеры и mDNS-сервисы больше не голосуют:
+бэкенд их не собирает (никакого активного probing портов), поэтому
+соответствующие ветки удалены.
+
 ### Сквозные слои
 
 - **`security/`** — `password.ts` (scrypt+соль), `jwt.ts` (access/refresh),
@@ -82,26 +89,30 @@
 | Сбор метрик node_exporter | `METRICS_POLL_INTERVAL_MS` | HTTP-скрейп + парсинг Prometheus-текста |
 | Оценка правил оповещений | `ALERT_EVALUATION_INTERVAL_MS` | проверка условий по последним метрикам |
 | Автоматизация | тот же цикл | проверка триггеров, запуск действий |
-| Очистка метрик | раз в час | удаление старше `METRICS_RETENTION_DAYS` |
+| Очистка метрик/событий/аудита | раз в 6 часов | удаление старше `METRICS_RETENTION_DAYS` / `EVENTS_RETENTION_DAYS` / `AUDIT_RETENTION_DAYS` (P2.17) |
 
 ## Схема БД (основные таблицы)
 
 ```
 users ──< refresh_tokens
 users ──< audit_logs
-devices ──< device_history
-devices ──< topology_nodes (device_id)
-topology_nodes ──< topology_edges (source/target)
-docker_hosts
-managed_hosts ──< metrics
-managed_hosts ──< storage_disks
-managed_hosts ──< storage_filesystems
-alert_rules ──< alerts ──< notifications ──> notification_channels
-automations ──< automation_runs
+users ──< devices / docker_hosts / managed_hosts / alert_rules
+users ──< notification_channels / automations / discovery_runs   (created_by → SET NULL)
+devices ──< device_history                                        (CASCADE)
+devices ──< topology_nodes (device_id → SET NULL)
+topology_nodes ──< topology_edges (source/target → CASCADE)
+managed_hosts ──< metrics / storage_disks / storage_filesystems  (CASCADE)
+alert_rules ──< alerts (rule_id → SET NULL)
+alerts ──< notifications (alert_id → CASCADE)
+notification_channels ──< notifications (channel_id → CASCADE)
+automations ──< automation_runs (automation_id → CASCADE)
 events
-discovery_runs
-settings
 ```
+
+Все внешние ключи (включая `UNIQUE(devices.ip)` и индекс
+`refresh_tokens.token_hash`) добавлены миграцией 006 (P2.18): перед созданием
+ограничений выполняется дедупликация — для каждого IP оставляется ранняя
+запись, «висячие» ссылки обнуляются (`SET NULL`) или удаляются.
 
 Полный DDL — в `backend/src/db/migrations/{sqlite,postgres}/001_init.sql`.
 Обе диалекта поддерживаются одним набором миграций.

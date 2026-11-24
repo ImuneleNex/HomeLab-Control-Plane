@@ -11,6 +11,8 @@ interface DiscoverJob {
   status: 'running' | 'done' | 'error';
   startedAt: string;
   finishedAt: string | null;
+  /** Running jobs update this while the discovery is still active (P2.9). */
+  lastHeartbeatAt: string;
   lldp: number;
   mac: number;
   created: number;
@@ -20,14 +22,41 @@ interface DiscoverJob {
 /** In-memory discovery job registry (P2-3). Jobs expire after 10 minutes. */
 const JOBS = new Map<string, DiscoverJob>();
 const JOB_TTL_MS = 10 * 60 * 1000;
+/** Heartbeat cadence for running jobs — far below the TTL. */
+const JOB_HEARTBEAT_MS = 30 * 1000;
+
+/**
+ * P2.9: a job is expired when it finished longer ago than the TTL, or when a
+ * RUNNING job has not sent a heartbeat for the TTL — a crashed discovery must
+ * never block future ones forever.
+ */
+export function isDiscoveryJobExpired(job: DiscoverJob, cutoff: number): boolean {
+  const finished = job.finishedAt ? new Date(job.finishedAt).getTime() : 0;
+  if (finished > 0) return finished < cutoff;
+  const last = Date.parse(job.lastHeartbeatAt ?? job.startedAt) || 0;
+  return last > 0 && last < cutoff;
+}
 
 function pruneJobs(): void {
   const cutoff = Date.now() - JOB_TTL_MS;
   for (const [id, job] of JOBS) {
-    const finished = job.finishedAt ? new Date(job.finishedAt).getTime() : 0;
-    if (finished > 0 && finished < cutoff) JOBS.delete(id);
+    if (isDiscoveryJobExpired(job, cutoff)) JOBS.delete(id);
   }
 }
+
+/**
+ * P2.31: node types are an enum, not an arbitrary string. The 16 device
+ * categories match `frontend/src/topology/constants.ts`; `'device'` is the
+ * backend's default for manual nodes (topology.service.ts), so it must stay
+ * accepted or export→import round-trips of manual nodes would break.
+ */
+const NODE_TYPES = [
+  'router', 'switch', 'firewall', 'server', 'nas', 'workstation', 'laptop',
+  'smartphone', 'printer', 'ap', 'iot', 'camera', 'tv', 'speaker', 'vm', 'unknown',
+  'device',
+] as const;
+
+const nodeTypeEnum = z.enum(NODE_TYPES);
 
 const importSchema = z.object({
   nodes: z
@@ -35,7 +64,7 @@ const importSchema = z.object({
       z.object({
         id: z.coerce.number().int(),
         label: z.string().min(1).max(128),
-        nodeType: z.string().max(32).optional(),
+        nodeType: nodeTypeEnum.optional(),
         x: z.coerce.number().min(-10000).max(10000).optional(),
         y: z.coerce.number().min(-10000).max(10000).optional(),
         color: z.string().max(16).optional(),
@@ -74,7 +103,7 @@ const importSchema = z.object({
 const nodeSchema = z.object({
   deviceId: z.coerce.number().int().nullable().optional(),
   label: z.string().min(1).max(128),
-  nodeType: z.string().max(32).optional(),
+  nodeType: nodeTypeEnum.optional(),
   x: z.coerce.number().min(-10000).max(10000).optional(),
   y: z.coerce.number().min(-10000).max(10000).optional(),
   color: z.string().max(16).optional(),
@@ -82,7 +111,7 @@ const nodeSchema = z.object({
 
 const updateNodeSchema = z.object({
   label: z.string().min(1).max(128).optional(),
-  nodeType: z.string().max(32).optional(),
+  nodeType: nodeTypeEnum.optional(),
   x: z.coerce.number().min(-10000).max(10000).optional(),
   y: z.coerce.number().min(-10000).max(10000).optional(),
   color: z.string().max(16).optional(),
@@ -147,10 +176,14 @@ const updateGroupSchema = z.object({
 
 export async function topologyRoutes(app: FastifyInstance): Promise<void> {
   const topology = new TopologyService(app.db, app.ctx.events);
-  const snmpOptions = () => ({
-    enabled: Boolean(process.env.SNMP_COMMUNITY),
-    community: process.env.SNMP_COMMUNITY || 'public',
-  });
+  // P2.14: SNMP settings come from the validated config, never process.env.
+  const snmpOptions = () => {
+    const community = getConfig().SNMP_COMMUNITY;
+    return {
+      enabled: Boolean(community),
+      community: community || 'public',
+    };
+  };
 
   app.get('/api/topology', { preHandler: app.requirePerm('topology:read') }, async (request, reply) => {
     await topology.syncFromDevices();
@@ -161,6 +194,12 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/topology/nodes', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
     const body = nodeSchema.parse(request.body);
+    // P2.8: a node referencing a device that does not exist would otherwise be
+    // silently dropped by the next syncFromDevices — refuse it up front.
+    if (body.deviceId != null) {
+      const device = await app.db.queryOne<{ id: number }>('SELECT id FROM devices WHERE id = ?', [body.deviceId]);
+      if (!device) return reply.code(404).send({ error: 'device not found' });
+    }
     const node = await topology.createNode(body);
     await auditRequest(app, request, 'topology.node.create', 'topology', node.id);
     return reply.code(201).send({ node });
@@ -394,6 +433,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
         status: 'running',
         startedAt: nowIso(),
         finishedAt: null,
+        lastHeartbeatAt: nowIso(),
         lldp: 0,
         mac: 0,
         created: 0,
@@ -401,6 +441,11 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
       };
       JOBS.set(jobId, job);
       void (async () => {
+        // P2.9: heartbeat while the discovery runs so pruneJobs can tell a
+        // live (but long) run apart from a crashed one.
+        const heartbeat = setInterval(() => {
+          job.lastHeartbeatAt = nowIso();
+        }, JOB_HEARTBEAT_MS);
         try {
           const result = await topology.discoverLinks({
             ...snmp,
@@ -417,6 +462,8 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
           job.finishedAt = nowIso();
           job.error = err instanceof Error ? err.message : String(err);
           logger.error(err, 'link discovery failed');
+        } finally {
+          clearInterval(heartbeat);
         }
       })();
       await auditRequest(app, request, 'topology.discover.links', 'topology', undefined, { jobId });

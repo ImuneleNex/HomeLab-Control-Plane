@@ -130,10 +130,22 @@ export class ManagedHostService {
     return host;
   }
 
+  /**
+   * P2.12: removing a host must also purge every dependent row in the same
+   * transaction — storage_disks / storage_filesystems were left orphaned
+   * (only metrics were cleaned) and would linger forever.
+   */
   async remove(id: number): Promise<boolean> {
-    const result = await this.db.execute('DELETE FROM managed_hosts WHERE id = ?', [id]);
-    await this.db.execute('DELETE FROM metrics WHERE host_id = ?', [id]);
-    return result.changes > 0;
+    let deleted = false;
+    await this.db.transaction(async (tx) => {
+      const result = await tx.execute('DELETE FROM managed_hosts WHERE id = ?', [id]);
+      if (result.changes === 0) return;
+      deleted = true;
+      await tx.execute('DELETE FROM metrics WHERE host_id = ?', [id]);
+      await tx.execute('DELETE FROM storage_disks WHERE host_id = ?', [id]);
+      await tx.execute('DELETE FROM storage_filesystems WHERE host_id = ?', [id]);
+    });
+    return deleted;
   }
 
   async markOk(id: number, error = ''): Promise<void> {

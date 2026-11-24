@@ -9,7 +9,7 @@ export type Role = 'admin' | 'operator' | 'viewer';
  *  viewer   — read-only
  */
 export const PERMISSIONS = {
-  'auth:login': ['admin', 'operator', 'viewer'],
+  // P2.15: `auth:login` removed — login is a public route and was never gated.
   'devices:read': ['admin', 'operator', 'viewer'],
   'devices:write': ['admin', 'operator'],
   'devices:delete': ['admin', 'operator'],
@@ -30,8 +30,9 @@ export const PERMISSIONS = {
   'events:read': ['admin', 'operator', 'viewer'],
   'audit:read': ['admin'],
   'users:manage': ['admin'],
+  // P2.15: `system:manage` removed — no route ever requested it; system
+  // endpoints are all read-only behind `system:read`.
   'system:read': ['admin', 'operator', 'viewer'],
-  'system:manage': ['admin'],
 } as const;
 
 export type Permission = keyof typeof PERMISSIONS;

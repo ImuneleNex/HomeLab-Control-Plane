@@ -51,9 +51,13 @@
 
 | Право | admin | operator | viewer |
 |---|---|---|---|
-| `devices:read`, `monitoring:read`, `storage:read`, `alerts:read`, `events:read` | ✅ | ✅ | ✅ |
-| `devices:write/delete`, `discovery:run`, `docker:control`, `alerts:manage`, `automation:manage` | ✅ | ✅ | — |
-| `docker:hosts:manage`, `users:manage`, `audit:read`, `system:manage` | ✅ | — | — |
+| `devices:read`, `monitoring:read`, `storage:read`, `alerts:read`, `alerts:ack`, `events:read`, `topology:read`, `docker:read`, `automation:read`, `system:read` | ✅ | ✅ | ✅ |
+| `devices:write/delete`, `discovery:run`, `topology:write`, `docker:control`, `alerts:manage`, `automation:manage`, `monitoring:manage` | ✅ | ✅ | — |
+| `docker:hosts:manage`, `users:manage`, `audit:read` | ✅ | — | — |
+
+> Полный список прав поддерживается в `security/rbac.ts` (P2.15): неиспользуемые
+> `auth:login` и `system:manage` удалены — таблица синхронизирована с реальными
+> `requirePerm`-проверками маршрутов.
 
 Реализация: `security/rbac.ts` + декоратор `requirePerm` в плагине auth.
 Без токена — **401**, с токеном, но без права — **403**.

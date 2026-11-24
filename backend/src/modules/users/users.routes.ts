@@ -77,12 +77,16 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
     );
     if (!current) return reply.code(404).send({ error: 'user not found' });
 
-    // Prevent the last admin from being demoted/deactivated (lockout protection)
-    if (params.id !== authUser(request).id && current.role === 'admin') {
+    // Prevent the last admin from being demoted/deactivated (lockout protection).
+    // Block only when the update *actually* changes the role away from admin or
+    // deactivates the account — an email/password-only edit must not 409 (P2.2).
+    const demotes = body.role !== undefined && body.role !== 'admin';
+    const deactivates = body.isActive === false;
+    if (params.id !== authUser(request).id && current.role === 'admin' && (demotes || deactivates)) {
       const admins = await app.db.query<{ id: number }>(
         "SELECT id FROM users WHERE role = 'admin' AND is_active = 1",
       );
-      if (admins.length <= 1 && (body.role !== 'admin' || body.isActive === false)) {
+      if (admins.length <= 1) {
         return reply.code(409).send({ error: 'cannot demote the last active admin' });
       }
     }

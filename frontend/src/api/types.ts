@@ -427,6 +427,19 @@ export interface Alert {
   resolvedAt: string | null;
 }
 
+/** P2.19: one notification-delivery attempt (written by notifyChannels). */
+export interface NotificationDelivery {
+  id: number;
+  alertId: number;
+  channelId: number;
+  channelName: string;
+  channelType: string;
+  status: 'sent' | 'failed';
+  error: string;
+  sentAt: string | null;
+  alertMessage: string;
+}
+
 // ---------- automation ----------
 export interface AutomationAction {
   type: 'notify' | 'create_alert' | 'docker_restart' | 'docker_start' | 'docker_stop' | 'webhook';

@@ -20,6 +20,14 @@ describe('CIDR expansion', () => {
     expect(() => expandCidr('192.168.1.0/7')).toThrow();
   });
 
+  it('rejects /15 and /8 scans that would expand to millions of hosts (P2.23)', () => {
+    // The old floor was /8 → 16.7M hosts; the safe floor is /16 (~65K).
+    expect(() => expandCidr('192.168.0.0/15')).toThrow(/\/16/);
+    expect(() => expandCidr('10.0.0.0/8')).toThrow(/\/16/);
+    // /16 itself remains valid.
+    expect(() => expandCidr('10.0.0.0/16')).not.toThrow();
+  });
+
   it('round-trips ip <-> int', () => {
     expect(ipToInt([192, 168, 1, 1])).toBe(3232235777);
     expect(intToIp(3232235777)).toBe('192.168.1.1');

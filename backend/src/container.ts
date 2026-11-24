@@ -10,15 +10,15 @@ import { StorageService } from './modules/storage/storage.service.js';
 import { AlertsService } from './modules/alerts/alerts.service.js';
 import { AutomationService } from './modules/automation/automation.service.js';
 import type { Container } from './types.js';
+import { getConfig } from './config.js';
 import { logger } from './logger.js';
-
-const ALERT_EVALUATION_INTERVAL_MS = 15_000;
 
 /**
  * Central service container. All singletons are constructed here so route
  * plugins and schedulers share one instance (timers, caches, subscriptions).
  */
 export async function buildContainer(db: Db, bus: EventBus): Promise<Container> {
+  const cfg = getConfig();
   const events = new EventsService(db, bus);
   const devices = new DevicesService(db, events);
   const metrics = new MetricsService(db);
@@ -64,7 +64,8 @@ export async function buildContainer(db: Db, bus: EventBus): Promise<Container> 
           }
         })
         .catch((err) => logger.error(err, 'alert evaluation failed'));
-    }, ALERT_EVALUATION_INTERVAL_MS),
+      // P2.3: the evaluation interval comes from config, not a hardcoded 15 s.
+    }, cfg.ALERT_EVALUATION_INTERVAL_MS),
   );
 
   async function stop(): Promise<void> {

@@ -1,42 +1,57 @@
 import type { Executor } from './executor.js';
-import { SystemExecutor } from './executor.js';
+import { SystemExecutor, platformPingCommand } from './executor.js';
 import { PingProbe, expandCidr } from './ping.js';
 import { ArpTable } from './arp.js';
 import { reverseLookupMany } from './dns.js';
-import { SnmpProbe, type SnmpOptions } from './snmp.js';
+import { SnmpProbe, type SnmpFacts, type SnmpOptions } from './snmp.js';
 import { classifyDevice } from './classify.js';
 import { inferOs } from './inference.js';
 import { lookupVendor } from './oui.js';
 import type { DiscoveredDevice, ScanCapabilities, ScanOptions } from './types.js';
 import { logger } from '../logger.js';
 
+/** Structural SnmpProbe shape — allows injecting a fake probe in tests (P2.22). */
+export interface SnmpProbeLike {
+  readonly enabled: boolean;
+  probe(ip: string): Promise<SnmpFacts | null>;
+}
+
 export interface DiscoveryDeps {
   executor?: Executor;
   snmp?: SnmpOptions;
   /** override for tests */
   platform?: NodeJS.Platform;
+  /** P2.22: inject a probe (tests measure SNMP concurrency without net-snmp). */
+  snmpProbe?: SnmpProbeLike;
 }
 
 export class NetworkScanner {
   private executor: Executor;
   private ping: PingProbe;
   private arp: ArpTable;
-  private snmp: SnmpProbe;
+  private snmp: SnmpProbeLike;
 
   constructor(deps: DiscoveryDeps = {}) {
     this.executor = deps.executor ?? new SystemExecutor();
     this.ping = new PingProbe(this.executor);
     this.arp = new ArpTable(this.executor);
-    this.snmp = new SnmpProbe(deps.snmp ?? { enabled: false });
+    this.snmp = deps.snmpProbe ?? new SnmpProbe(deps.snmp ?? { enabled: false });
   }
 
-  capabilities(): ScanCapabilities {
+  /**
+   * P2.20: ping availability is probed for real (through the injected
+   * executor, so tests stay hermetic) instead of being hardcoded `true`.
+   */
+  async capabilities(): Promise<ScanCapabilities> {
+    const ping = (await this.executor.run(platformPingCommand(), [])).code !== null;
     return {
-      ping: true,
+      ping,
       arp: true,
       reverseDns: true,
       snmp: this.snmp.enabled,
-      lldp: false, // provided by the remote agent
+      // P2.21: LLDP is walked by the backend itself (LLDP-MIB over SNMP in
+      // links.ts + topology link discovery) — not provided by a remote agent.
+      lldp: this.snmp.enabled,
       platform: process.platform,
     };
   }
@@ -65,15 +80,14 @@ export class NetworkScanner {
     // 3. Reverse DNS for alive hosts
     const hostnames = await reverseLookupMany(alive, opts.concurrency);
 
-    // 4. Optional SNMP enrichment
-    const snmpFacts = new Map<string, Awaited<ReturnType<SnmpProbe['probe']>>>();
+    // 4. Optional SNMP enrichment — bounded concurrency (P2.22): an unbounded
+    // Promise.all over every alive host could spawn hundreds of sessions.
+    const snmpFacts = new Map<string, SnmpFacts>();
     if (opts.snmp && this.snmp.enabled) {
-      await Promise.all(
-        alive.map(async (ip) => {
-          const facts = await this.snmp.probe(ip);
-          if (facts) snmpFacts.set(ip, facts);
-        }),
-      );
+      await mapLimit(alive, opts.snmpConcurrency ?? 8, async (ip) => {
+        const facts = await this.snmp.probe(ip);
+        if (facts) snmpFacts.set(ip, facts);
+      });
     }
 
     // Build device records
@@ -126,6 +140,23 @@ export class NetworkScanner {
     }
     return [...merged.values()];
   }
+}
+
+/**
+ * P2.22: run `fn` over `items` with at most `limit` concurrent invocations,
+ * preserving order in the result array. Workers pull from a shared index.
+ */
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx]!);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 export { lookupVendor, inferOs, classifyDevice };

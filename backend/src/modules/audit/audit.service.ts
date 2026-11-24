@@ -36,7 +36,7 @@ export class AuditService {
     );
   }
 
-  async list(limit = 100, userId?: number): Promise<AuditEntry[]> {
+  async list(limit = 100, userId?: number, offset = 0): Promise<AuditEntry[]> {
     const rows = await this.db.query<{
       id: number;
       user_id: number | null;
@@ -48,10 +48,11 @@ export class AuditService {
       details: string;
       created_at: string;
     }>(
+      // P2.17: offset pagination for browsing the log.
       userId
-        ? 'SELECT id, user_id, action, resource_type, resource_id, ip, user_agent, details, created_at FROM audit_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?'
-        : 'SELECT id, user_id, action, resource_type, resource_id, ip, user_agent, details, created_at FROM audit_logs ORDER BY id DESC LIMIT ?',
-      userId ? [userId, limit] : [limit],
+        ? 'SELECT id, user_id, action, resource_type, resource_id, ip, user_agent, details, created_at FROM audit_logs WHERE user_id = ? ORDER BY id DESC LIMIT ? OFFSET ?'
+        : 'SELECT id, user_id, action, resource_type, resource_id, ip, user_agent, details, created_at FROM audit_logs ORDER BY id DESC LIMIT ? OFFSET ?',
+      userId ? [userId, limit, offset] : [limit, offset],
     );
     return rows.map((r) => ({
       id: Number(r.id),
@@ -64,6 +65,13 @@ export class AuditService {
       details: safeJson(r.details),
       createdAt: r.created_at,
     }));
+  }
+
+  /** P2.17: purge audit entries older than `days`, returning how many were removed. */
+  async purgeOlderThan(days: number): Promise<number> {
+    const cutoff = new Date(Date.now() - days * 24 * 3600 * 1000).toISOString();
+    const result = await this.db.execute('DELETE FROM audit_logs WHERE created_at < ?', [cutoff]);
+    return result.changes;
   }
 }
 

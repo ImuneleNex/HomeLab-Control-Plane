@@ -3,7 +3,7 @@ import type {
   ContainerStats, Device, DeviceStats, DiscoveryCapabilities, DiscoveryRun, DiskRecord,
   DockerContainer, DockerHost, DockerImage, DockerInfo, DockerNetwork, DockerVolume,
   DiscoverJob, DiscoverStart, DomainEvent, FilesystemRecord, HostOverview, ImportResult,
-  ManagedHost, MetricPoint, MetricSample, NodeDetail, NotificationChannel,
+  ManagedHost, MetricPoint, MetricSample, NodeDetail, NotificationChannel, NotificationDelivery,
   StorageSummaryHost, SystemCapabilities, SystemInfo, SystemStatus, TopologyEdge,
   TopologyGroup, TopologyInterface, TopologyNode, TopologySnapshot, User, ErrorBody,
 } from './types';
@@ -287,6 +287,8 @@ export const api = {
     request<{ alerts: Alert[] }>('/api/alerts', { query: q }),
   acknowledgeAlert: (id: number) => request<{ alert: Alert }>(`/api/alerts/${id}/acknowledge`, { method: 'PATCH' }),
   resolveAlert: (id: number) => request<{ alert: Alert }>(`/api/alerts/${id}/resolve`, { method: 'PATCH' }),
+  // notification delivery log (P2.19)
+  notifications: (limit = 50) => request<{ notifications: NotificationDelivery[] }>(`/api/alerts/notifications?limit=${limit}`),
 
   // automation
   automations: () => request<{ automations: Automation[] }>('/api/automations'),
@@ -296,7 +298,7 @@ export const api = {
   deleteAutomation: (id: number) => request<{ ok: boolean }>(`/api/automations/${id}`, { method: 'DELETE' }),
   automationRuns: (automationId?: number, limit = 50) =>
     request<{ runs: AutomationRun[] }>('/api/automations/runs', { query: { automationId, limit } }),
-  testAutomation: (id: number) => request<{ ok: boolean; message: string }>(`/api/automations/${id}/test`, { method: 'POST' }),
+  testAutomation: (id: number) => request<{ ok: boolean; conditionMet: boolean; message: string }>(`/api/automations/${id}/test`, { method: 'POST' }),
 
   // events
   events: (limit = 100) => request<{ events: DomainEvent[] }>(`/api/events?limit=${limit}`),

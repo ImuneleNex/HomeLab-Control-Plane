@@ -201,23 +201,13 @@ export class TopologyService {
       const existing = await tx.query<Record<string, unknown>>(
         'SELECT id, device_id, label, node_type, hidden, type_source, label_source FROM topology_nodes WHERE device_id IS NOT NULL',
       );
-      const deviceIds = new Set(devices.map((d) => Number(d.id)));
       const byDevice = new Map<number, Record<string, unknown>>();
       for (const n of existing) byDevice.set(Number(n.device_id), n);
 
-      // Remove nodes whose device no longer exists (deleted device) and every
-      // edge incident to them, in the same transaction (P2-4: no dangling edges).
-      const orphanIds = existing
-        .filter((n) => !deviceIds.has(Number(n.device_id)))
-        .map((n) => Number(n.id));
-      if (orphanIds.length > 0) {
-        const ph = orphanIds.map(() => '?').join(',');
-        await tx.execute(
-          `DELETE FROM topology_edges WHERE source_node_id IN (${ph}) OR target_node_id IN (${ph})`,
-          [...orphanIds, ...orphanIds],
-        );
-        await tx.execute(`DELETE FROM topology_nodes WHERE id IN (${ph})`, orphanIds);
-      }
+      // P2.8: no silent orphan cleanup here. A node whose device was deleted
+      // stays visible (device: null) until the user removes it explicitly via
+      // DELETE /api/topology/nodes/:id — auto-deleting user-visible nodes was
+      // silent data loss. `deviceIds` is no longer needed for pruning.
 
       const created: number[] = [];
       const now = nowIso();

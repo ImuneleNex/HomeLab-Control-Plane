@@ -62,8 +62,12 @@ export function expandCidr(cidr: string): string[] {
   if (!m) throw new Error(`invalid CIDR: ${cidr}`);
   const [, a, b, c, d, prefixStr] = m;
   const prefix = Number(prefixStr);
-  if (prefix < 8 || prefix > 30) {
-    throw new Error(`unsupported prefix /${prefix} (supported /8–/30)`);
+  // P2.23: a /8 would expand to ~16.7M hosts (memory + a ping per host) —
+  // one scan could take down the box. The floor is /16 (~65K hosts), which is
+  // still generous for a home lab; watchdog/config-sourced subnets hit this
+  // guard too, since every scan path funnels through expandCidr.
+  if (prefix < 16 || prefix > 30) {
+    throw new Error(`unsupported prefix /${prefix} (supported /16–/30)`);
   }
   const shift = 32 - prefix;
   const base = ipToInt([Number(a), Number(b), Number(c), Number(d)]);

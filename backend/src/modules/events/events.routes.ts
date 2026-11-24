@@ -7,9 +7,10 @@ export async function eventsRoutes(app: FastifyInstance): Promise<void> {
       .object({
         limit: z.coerce.number().int().min(1).max(500).default(100),
         sinceId: z.coerce.number().int().optional(),
+        offset: z.coerce.number().int().min(0).default(0),
       })
       .parse(request.query);
-    const events = await app.ctx.events.list(q.limit, q.sinceId ? String(q.sinceId) : undefined);
+    const events = await app.ctx.events.list(q.limit, q.sinceId ? String(q.sinceId) : undefined, q.offset);
     return reply.send({ events });
   });
 

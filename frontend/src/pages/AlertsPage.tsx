@@ -12,6 +12,7 @@ export function AlertsPage() {
   const { data: rules, run: reloadRules } = useAsync(() => api.alertRules(), []);
   const { data: channels, run: reloadChannels } = useAsync(() => api.channels(), []);
   const { data: alerts, run: reloadAlerts } = useAsync(() => api.alerts({ limit: 200 }), []);
+  const { data: deliveries, run: reloadDeliveries } = useAsync(() => api.notifications(), []);
   const [showRule, setShowRule] = useState(false);
   const [showChannel, setShowChannel] = useState(false);
 
@@ -96,6 +97,45 @@ export function AlertsPage() {
                       </button>
                     )}
                   </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      <div className="card" style={{ marginTop: 16 }}>
+        <div className="card-title">
+          <span>Доставка уведомлений</span>
+          <button className="btn ghost small" onClick={() => void reloadDeliveries().catch(() => {})}>Обновить</button>
+        </div>
+        {deliveries === null ? (
+          <Spinner />
+        ) : deliveries.notifications.length === 0 ? (
+          <div className="muted small">Доставок ещё не было (лог появляется при отправке по каналам).</div>
+        ) : (
+          <table>
+            <thead>
+              <tr>
+                <th>Канал</th>
+                <th>Статус</th>
+                <th>Алерт</th>
+                <th>Ошибка</th>
+                <th>Когда</th>
+              </tr>
+            </thead>
+            <tbody>
+              {deliveries.notifications.map((d) => (
+                <tr key={d.id}>
+                  <td>{d.channelName} <span className="muted small">({d.channelType})</span></td>
+                  <td>
+                    <span className={`badge ${d.status === 'sent' ? 'green' : 'red'}`}>
+                      {d.status === 'sent' ? 'отправлено' : 'ошибка'}
+                    </span>
+                  </td>
+                  <td className="small">{d.alertMessage || `#${d.alertId}`}</td>
+                  <td className="small muted">{d.status === 'failed' ? d.error.slice(0, 80) : ''}</td>
+                  <td className="small muted nowrap">{d.sentAt ? fromNow(d.sentAt) : '—'}</td>
                 </tr>
               ))}
             </tbody>

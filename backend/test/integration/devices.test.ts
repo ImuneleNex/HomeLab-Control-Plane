@@ -117,6 +117,41 @@ describe('devices API', () => {
     expect(res.statusCode).toBe(400);
   });
 
+  it('rejects a duplicate device IP with 409 (P2.18)', async () => {
+    const first = await createDevice({ name: 'Router', ip: '192.168.1.1' });
+    expect(first.statusCode).toBe(201);
+    // The UNIQUE(devices.ip) constraint from migration 006 turns a second
+    // insert into a clean 409 instead of a second device row (the old bug).
+    const dup = await createDevice({ name: 'Router clone', ip: '192.168.1.1' });
+    expect(dup.statusCode).toBe(409);
+    // Only one device exists with that IP.
+    const list = await t.app.inject({
+      method: 'GET',
+      url: '/api/devices?search=192.168.1.1',
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    const body = JSON.parse(list.body) as { total: number };
+    expect(body.total).toBe(1);
+  });
+
+  it('returns the real total count across pages (P2.1)', async () => {
+    // Create 15 devices with a distinctive name, then ask for a page of 5
+    // filtered to that prefix — total must be 15 (the whole match set),
+    // not the page size.
+    for (let i = 0; i < 15; i++) {
+      await createDevice({ name: `paged-${i}`, ip: `192.168.2.${100 + i}` });
+    }
+    const res = await t.app.inject({
+      method: 'GET',
+      url: '/api/devices?search=paged-&limit=5&offset=0',
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body) as { devices: unknown[]; total: number };
+    expect(body.devices.length).toBe(5);
+    expect(body.total).toBe(15);
+  });
+
   it('escapes LIKE wildcards in search (P1.8)', async () => {
     await createDevice({ name: 'disk 100%', ip: '192.168.1.60' });
     await createDevice({ name: 'disk 100x', ip: '192.168.1.61' });

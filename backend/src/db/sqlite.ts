@@ -56,20 +56,51 @@ export class SqliteDb implements Db {
     };
   }
 
+  /** P2.27: nesting depth — 0 = no transaction active. */
+  private txDepth = 0;
+
   async transaction<T>(fn: (db: Db) => Promise<T>): Promise<T> {
-    this.conn.exec('BEGIN');
+    // P2.27: nested transactions. The Postgres wrapper treated nested calls as
+    // passthrough (same outer tx); SQLite used to throw "cannot start a
+    // transaction within a transaction". Now the outermost call opens a BEGIN
+    // and nested calls open SAVEPOINTs, so both dialects accept nesting. An
+    // inner failure rolls back to its savepoint and rethrows; an uncaught
+    // failure still aborts the whole transaction — the same end state as
+    // Postgres, which has no savepoints.
+    if (this.txDepth === 0) {
+      this.conn.exec('BEGIN');
+      this.txDepth = 1;
+      try {
+        const result = await fn(this);
+        this.conn.exec('COMMIT');
+        this.txDepth = 0;
+        return result;
+      } catch (err) {
+        this.conn.exec('ROLLBACK');
+        this.txDepth = 0;
+        throw err;
+      }
+    }
+    const sp = `sp_${this.txDepth}`;
+    this.conn.exec(`SAVEPOINT ${sp}`);
+    this.txDepth += 1;
     try {
       const result = await fn(this);
-      this.conn.exec('COMMIT');
+      this.conn.exec(`RELEASE ${sp}`);
+      this.txDepth -= 1;
       return result;
     } catch (err) {
-      this.conn.exec('ROLLBACK');
+      // ROLLBACK TO keeps the savepoint defined, so RELEASE still works.
+      this.conn.exec(`ROLLBACK TO ${sp}`);
+      this.conn.exec(`RELEASE ${sp}`);
+      this.txDepth -= 1;
       throw err;
     }
   }
 
   async ping(): Promise<void> {
-    this.queryOne('SELECT 1 AS ok');
+    // P2.28: the missing await made a failure an unhandled rejection.
+    await this.queryOne('SELECT 1 AS ok');
   }
 
   async close(): Promise<void> {

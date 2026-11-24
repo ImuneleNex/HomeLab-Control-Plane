@@ -46,9 +46,17 @@ const EnvSchema = z
     DISCOVERY_SUBNETS: z.string().default('192.168.1.0/24'),
     DISCOVERY_PING_TIMEOUT_MS: z.coerce.number().int().min(50).max(5000).default(400),
     DISCOVERY_CONCURRENCY: z.coerce.number().int().min(1).max(500).default(50),
+    /** P2.22: how many SNMP enrichment probes may run concurrently during a scan. */
+    DISCOVERY_SNMP_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(16),
+    /** Optional SNMP community string — when set, SNMP link discovery is enabled (P2.14). */
+    SNMP_COMMUNITY: z.string().optional(),
 
     METRICS_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(14),
     METRICS_POLL_INTERVAL_MS: z.coerce.number().int().min(1000).default(15000),
+
+    /** P2.17: how long events / audit logs are kept before the cleanup loop purges them. */
+    EVENTS_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(30),
+    AUDIT_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(90),
 
     ALERT_EVALUATION_INTERVAL_MS: z.coerce.number().int().min(1000).default(15000),
     TELEGRAM_BOT_TOKEN: z.string().default(''),

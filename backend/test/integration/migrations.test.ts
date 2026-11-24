@@ -29,7 +29,6 @@ const REQUIRED_TABLES = [
   'automations',
   'automation_runs',
   'events',
-  'settings',
   'discovery_runs',
 ];
 
@@ -132,6 +131,78 @@ describe('database migrations', () => {
     expect(hostCols).toContain('tls_reject_unauthorized');
   });
 
+  it(`adds alert acknowledge columns (005) (${driver})`, async () => {
+    const alertCols = await columnNames(db, 'alerts');
+    expect(alertCols).toContain('acknowledged_at');
+    expect(alertCols).toContain('acknowledged_by');
+  });
+
+  it(`adds FK constraints, unique device IP and token index (006) (${driver})`, async () => {
+    // UNIQUE(devices.ip) — replaces the plain ip lookup index from 001.
+    expect(await indexNames(db, 'devices')).toContain('uq_devices_ip');
+    // Token lookup index for refresh-token validation.
+    expect(await indexNames(db, 'refresh_tokens')).toContain('idx_refresh_tokens_hash');
+    // topology_nodes.device_id is FK'd to devices.
+    const nodeFks =
+      driver === 'sqlite'
+        ? await db.query<{ table: string; from: string }>('PRAGMA foreign_key_list(topology_nodes)')
+        : await db.query<{ table_name: string; column_name: string; foreign_table_name: string }>(
+            `SELECT tc.table_name, kcu.column_name, ccu.table_name AS foreign_table_name
+             FROM information_schema.table_constraints tc
+             JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name
+             JOIN information_schema.constraint_column_usage ccu ON ccu.constraint_name = tc.constraint_name
+             WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_name = 'topology_nodes'`,
+          );
+    expect(nodeFks.length).toBeGreaterThan(0);
+    if (driver === 'sqlite') {
+      expect(String((nodeFks[0] as { table: string }).table)).toBe('devices');
+    } else {
+      expect(String((nodeFks[0] as { foreign_table_name: string }).foreign_table_name)).toBe('devices');
+    }
+  });
+
+  it(`enforces the new foreign keys and UNIQUE(devices.ip) (006) (${driver})`, async () => {
+    // metrics.host_id must reference an existing managed_hosts row.
+    await expect(
+      db.execute(
+        "INSERT INTO metrics (host_id, name, value, collected_at) VALUES (999999, 'cpu', 1, '2026-01-01T00:00:00.000Z')",
+      ),
+    ).rejects.toThrow();
+    // A second device with the same IP is rejected.
+    const now = new Date().toISOString();
+    await db.execute(`INSERT INTO devices (name, ip, created_at, updated_at) VALUES ('dup-a', '10.0.0.1', ?, ?)`, [
+      now,
+      now,
+    ]);
+    await expect(
+      db.execute(`INSERT INTO devices (name, ip, created_at, updated_at) VALUES ('dup-b', '10.0.0.1', ?, ?)`, [
+        now,
+        now,
+      ]),
+    ).rejects.toThrow();
+  });
+
+  it(`deduplicates legacy duplicate device IPs when 006 applies (${driver})`, async () => {
+    const legacy = await freshDb();
+    await runMigrations(legacy, driver); // 1..6
+    await rollbackLast(legacy, driver); // 006 → 005-era schema (no UNIQUE ip yet)
+    const now = new Date().toISOString();
+    await legacy.execute(`INSERT INTO devices (name, ip, created_at, updated_at) VALUES ('dup-old', '10.9.9.9', ?, ?)`, [
+      now,
+      now,
+    ]);
+    await legacy.execute(`INSERT INTO devices (name, ip, created_at, updated_at) VALUES ('dup-new', '10.9.9.9', ?, ?)`, [
+      now,
+      now,
+    ]);
+    // Re-applying 006 keeps the earliest row per IP, then builds UNIQUE(ip).
+    await runMigrations(legacy, driver);
+    const rows = await legacy.query<{ name: string }>('SELECT name FROM devices WHERE ip = ?', ['10.9.9.9']);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.name).toBe('dup-old');
+    await legacy.close();
+  });
+
   it(`is idempotent on a second run (${driver})`, async () => {
     const again = await runMigrations(db, driver);
     expect(again).toEqual([]);
@@ -144,6 +215,8 @@ describe('database migrations', () => {
       { version: 2, name: 'topology_upgrade' },
       { version: 3, name: 'topology_fixes' },
       { version: 4, name: 'security' },
+      { version: 5, name: 'alert_ack' },
+      { version: 6, name: 'fk_unique' },
     ]);
   });
 });
@@ -152,15 +225,21 @@ describe('migration rollback (down scripts)', () => {
   it(`reverses the topology fixes schema on rollback (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 006
+    await rollbackLast(db, driver); // 005
     await rollbackLast(db, driver); // 004
     await rollbackLast(db, driver); // 003
 
-    // Markers for 004 and 003 are gone.
+    // Markers for 005, 004 and 003 are gone.
     const rows = await db.query<{ version: number }>('SELECT version FROM schema_migrations');
     expect(rows).toEqual([
       { version: 1 },
       { version: 2 },
     ]);
+
+    // Columns added by 005 are dropped.
+    expect(await columnNames(db, 'alerts')).not.toContain('acknowledged_at');
+    expect(await columnNames(db, 'alerts')).not.toContain('acknowledged_by');
 
     // Columns added by 004 are dropped.
     expect(await columnNames(db, 'users')).not.toContain('token_epoch');
@@ -183,6 +262,8 @@ describe('migration rollback (down scripts)', () => {
   it(`reverses the topology upgrade schema on a second rollback (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 006
+    await rollbackLast(db, driver); // 005
     await rollbackLast(db, driver); // 004
     await rollbackLast(db, driver); // 003
     await rollbackLast(db, driver); // 002
@@ -217,17 +298,21 @@ describe('migration rollback (down scripts)', () => {
   it(`re-applies rolled back migrations cleanly (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 006
+    await rollbackLast(db, driver); // 005
     await rollbackLast(db, driver); // 004
     await rollbackLast(db, driver); // 003
     await rollbackLast(db, driver); // 002
 
     const applied = await runMigrations(db, driver);
-    expect(applied).toEqual(['2_topology_upgrade', '3_topology_fixes', '4_security']);
+    expect(applied).toEqual(['2_topology_upgrade', '3_topology_fixes', '4_security', '5_alert_ack', '6_fk_unique']);
 
     const nodeCols = await columnNames(db, 'topology_nodes');
     expect(nodeCols).toContain('hidden');
     expect(await indexNames(db, 'topology_nodes')).toContain('uq_topology_nodes_device');
     expect(await columnNames(db, 'users')).toContain('token_epoch');
+    expect(await columnNames(db, 'alerts')).toContain('acknowledged_at');
+    expect(await columnNames(db, 'alerts')).toContain('acknowledged_by');
 
     await db.close();
   });
@@ -235,6 +320,8 @@ describe('migration rollback (down scripts)', () => {
   it(`rolls back the full schema to an empty database (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 006
+    await rollbackLast(db, driver); // 005
     await rollbackLast(db, driver); // 004
     await rollbackLast(db, driver); // 003
     await rollbackLast(db, driver); // 002

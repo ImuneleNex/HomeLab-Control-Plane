@@ -69,10 +69,47 @@ describe('network discovery (service level, fake executor)', () => {
 
   it('reports capabilities', async () => {
     const scanner = new NetworkScanner({ executor: fakeExecutor });
-    const caps = scanner.capabilities();
+    const caps = await scanner.capabilities();
     expect(caps.ping).toBe(true);
     expect(caps.arp).toBe(true);
     expect(caps.reverseDns).toBe(true);
+  });
+
+  it('probes ping availability through the executor (P2.20)', async () => {
+    // A fake that simulates a missing binary: spawn fails → code null.
+    const noPing: Executor = {
+      async run() {
+        return { stdout: '', stderr: '', code: null };
+      },
+    };
+    const scanner = new NetworkScanner({ executor: noPing });
+    const caps = await scanner.capabilities();
+    expect(caps.ping).toBe(false);
+  });
+
+  it('limits concurrent SNMP enrichment probes (P2.22)', async () => {
+    let active = 0;
+    let maxActive = 0;
+    const probe = {
+      enabled: true,
+      async probe(ip: string) {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((r) => setTimeout(r, 15));
+        active--;
+        return { sysName: `host-${ip}`, sysDescr: '', sysObjectID: '', sysUpTime: null, vendor: '' };
+      },
+    };
+    const scanner = new NetworkScanner({ executor: fakeExecutor, snmpProbe: probe });
+    // /29 → 6 hosts, all "reachable" via the fake executor; cap probes at 2.
+    const devices = await scanner.scanSubnet('10.0.0.0/29', {
+      timeoutMs: 200,
+      concurrency: 10,
+      snmp: true,
+      snmpConcurrency: 2,
+    });
+    expect(devices).toHaveLength(6);
+    expect(maxActive).toBeLessThanOrEqual(2);
   });
 });
 

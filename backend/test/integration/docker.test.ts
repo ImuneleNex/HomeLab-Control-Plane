@@ -11,6 +11,10 @@ function createMockDocker(): Promise<{ server: http.Server; host: string; port: 
   const host = localIpv4();
   if (!host) throw new Error('no non-loopback IPv4 interface for the mock docker server');
 
+  // Captured log query parameters — dockerode forwards `since`/`timestamps`
+  // here, and the P2.4 test asserts they actually reach the engine API.
+  const captured = { logQueries: [] as Array<{ since?: string; timestamps?: string }> };
+
   const server = http.createServer((req, res) => {
     res.setHeader('content-type', 'application/json');
     const url = req.url ?? '';
@@ -58,13 +62,22 @@ function createMockDocker(): Promise<{ server: http.Server; host: string; port: 
       );
       return;
     }
+    const logsMatch = url.match(/^\/containers\/[^/]+\/logs\?(.*)$/);
+    if (logsMatch) {
+      const q = Object.fromEntries(new URLSearchParams(logsMatch[1]));
+      captured.logQueries.push({ since: q.since, timestamps: q.timestamps });
+      // docker logs endpoint returns a raw multiplexed stream; an empty
+      // stream is a valid (empty) response.
+      res.end('');
+      return;
+    }
     res.end('{}');
   });
 
   return new Promise((resolve) => {
     server.listen(0, host, () => {
       const port = (server.address() as { port: number }).port;
-      resolve({ server, host, port });
+      resolve({ server, host, port, logQueries: captured.logQueries });
     });
   });
 }
@@ -85,7 +98,7 @@ function localIpv4(): string | undefined {
 describe('docker hosts API', () => {
   let t: TestApp;
   let admin: TestUser;
-  let mock: { server: http.Server; host: string; port: number };
+  let mock: { server: http.Server; host: string; port: number; logQueries: Array<{ since?: string; timestamps?: string }> };
   let hostId: number;
 
   beforeAll(async () => {
@@ -220,6 +233,33 @@ describe('docker hosts API', () => {
       payload: { name: 'Local', host: '/var/run/docker.sock', protocol: 'socket' },
     });
     expect(res.statusCode).toBe(201);
+  });
+
+  it('forwards since and timestamps to the docker logs API (P2.4)', async () => {
+    const before = mock.logQueries.length;
+    const res = await t.app.inject({
+      method: 'GET',
+      url: `/api/docker/hosts/${hostId}/containers/abc123def456/logs?since=1700000000&timestamps=true`,
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    expect(res.statusCode).toBe(200);
+    const query = mock.logQueries.at(-1);
+    expect(query).toBeDefined();
+    expect(query!.since).toBe('1700000000');
+    expect(query!.timestamps).toBe('true');
+    expect(mock.logQueries.length).toBe(before + 1);
+  });
+
+  it('defaults timestamps to false when omitted (P2.4)', async () => {
+    const res = await t.app.inject({
+      method: 'GET',
+      url: `/api/docker/hosts/${hostId}/containers/abc123def456/logs`,
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    expect(res.statusCode).toBe(200);
+    const query = mock.logQueries.at(-1);
+    expect(query).toBeDefined();
+    expect(query!.timestamps).toBe('false');
   });
 
   it('defaults tlsRejectUnauthorized to true and allows opt-out (P1.5)', async () => {

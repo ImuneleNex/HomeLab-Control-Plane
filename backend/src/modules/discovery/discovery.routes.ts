@@ -8,10 +8,11 @@ import { nowIso } from '../../db/index.js';
 import { logger } from '../../logger.js';
 
 const scanSchema = z.object({
-  // ping-based scanning supports /8–/30 (see discovery/ping.ts); reject /31, /32 and
-  // smaller-than-/8 up front so the scanner never fails mid-run.
+  // ping-based scanning supports /16–/30 (see discovery/ping.ts); reject /31,
+  // /32 and anything larger than /16 up front so the scanner never fails
+  // mid-run — and a /8 request can't allocate 16.7M hosts (P2.23).
   subnets: z
-    .array(z.string().regex(/^\d{1,3}(\.\d{1,3}){3}\/(?:[89]|[12]\d|30)$/))
+    .array(z.string().regex(/^\d{1,3}(\.\d{1,3}){3}\/(?:1[6-9]|2\d|30)$/))
     .min(1)
     .max(10)
     .optional(),
@@ -19,10 +20,12 @@ const scanSchema = z.object({
 });
 
 export async function discoveryRoutes(app: FastifyInstance): Promise<void> {
+  // P2.14: SNMP settings come from the validated config, never process.env.
+  const cfg = getConfig();
   const deps: DiscoveryDeps = {
     snmp: {
-      enabled: Boolean(process.env.SNMP_COMMUNITY),
-      community: process.env.SNMP_COMMUNITY || 'public',
+      enabled: Boolean(cfg.SNMP_COMMUNITY),
+      community: cfg.SNMP_COMMUNITY || 'public',
     },
   };
   const scanner = new NetworkScanner(deps);
@@ -31,7 +34,7 @@ export async function discoveryRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/api/discovery/capabilities',
     { preHandler: app.requirePerm('devices:read') },
-    async (request, reply) => reply.send(scanner.capabilities()),
+    async (request, reply) => reply.send(await scanner.capabilities()),
   );
 
   app.post(
@@ -81,7 +84,7 @@ async function startScan(app: FastifyInstance, subnets: string[], withSnmp: bool
   // Fire and forget: scans run in background, updates are streamed via events.
   void (async () => {
     const scanner = new NetworkScanner({
-      snmp: { enabled: withSnmp, community: process.env.SNMP_COMMUNITY || 'public' },
+      snmp: { enabled: withSnmp, community: getConfig().SNMP_COMMUNITY || 'public' },
     });
     try {
       const cfg = getConfig();
@@ -89,6 +92,7 @@ async function startScan(app: FastifyInstance, subnets: string[], withSnmp: bool
         timeoutMs: cfg.DISCOVERY_PING_TIMEOUT_MS,
         concurrency: cfg.DISCOVERY_CONCURRENCY,
         snmp: withSnmp,
+        snmpConcurrency: cfg.DISCOVERY_SNMP_CONCURRENCY,
       });
       const created = await new DevicesService(app.db, app.ctx.events).upsertDiscovered(found, byUserId);
       await app.db.execute(

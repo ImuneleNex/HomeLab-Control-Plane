@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeAll, afterAll } from 'vitest';
+import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest';
 import { createTestApp, loginAsAdmin, type TestApp, type TestUser } from '../helpers/testApp.js';
 
 describe('topology API', () => {
@@ -110,6 +110,24 @@ describe('topology API', () => {
     const body = JSON.parse(res.body) as { node: { id: number; nodeType: string; x: number } };
     expect(body.node.nodeType).toBe('ap');
     expect(body.node.x).toBe(100);
+  });
+
+  it('rejects an unknown node type with 400 (P2.31)', async () => {
+    const res = await t.app.inject({
+      method: 'POST',
+      url: '/api/topology/nodes',
+      headers: headers(),
+      payload: { label: 'bogus', nodeType: 'banana' },
+    });
+    expect(res.statusCode).toBe(400);
+    // The enum still accepts the backend's own manual-node default.
+    const ok = await t.app.inject({
+      method: 'POST',
+      url: '/api/topology/nodes',
+      headers: headers(),
+      payload: { label: 'manual', nodeType: 'device' },
+    });
+    expect(ok.statusCode).toBe(201);
   });
 
   it('updates a node type and records history', async () => {
@@ -555,78 +573,129 @@ describe('topology API', () => {
     expect(Number(after[0]?.c)).toBe(Number(before[0]?.c));
   });
 
-  it('removes orphaned nodes when devices are deleted', async () => {
+  it('rejects a node whose deviceId does not exist (P2.8)', async () => {
+    const res = await t.app.inject({
+      method: 'POST',
+      url: '/api/topology/nodes',
+      headers: headers(),
+      payload: { deviceId: 999999, label: 'ghost-node' },
+    });
+    expect(res.statusCode).toBe(404);
+  });
+
+  it('keeps a device-backed node after the device is deleted until removed explicitly (P2.8)', async () => {
     const devId = await createDevice('10.0.0.5', 'temp-host', 'server');
     await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+
+    // Delete the device: its node must SURVIVE (no silent orphan cleanup),
+    // with device: null — migration 006 even nulls device_id via the FK
+    // (ON DELETE SET NULL), so the link is dropped but the node stays.
     await t.app.inject({
       method: 'DELETE',
       url: `/api/devices/${devId}`,
       headers: headers(),
     });
-    const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
-    const body = JSON.parse(snap.body) as { nodes: Array<{ deviceId: number | null }> };
-    expect(body.nodes.some((n) => n.deviceId === devId)).toBe(false);
+    let snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    let body = JSON.parse(snap.body) as {
+      nodes: Array<{ id: number; deviceId: number | null; label: string }>;
+    };
+    const stale = body.nodes.find((n) => n.label === 'temp-host');
+    expect(stale).toBeDefined();
+    expect(stale!.deviceId).toBeNull();
+
+    // Explicit removal still works.
+    const del = await t.app.inject({
+      method: 'DELETE',
+      url: `/api/topology/nodes/${stale!.id}`,
+      headers: headers(),
+    });
+    expect(del.statusCode).toBe(200);
+    snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    body = JSON.parse(snap.body) as {
+      nodes: Array<{ id: number; deviceId: number | null; label: string }>;
+    };
+    expect(body.nodes.some((n) => n.label === 'temp-host')).toBe(false);
   });
 
   it('smoke-tests link discovery end-to-end with a fake SNMP layer', async () => {
-    const { setSnmpSessionFactory, resetSnmpSessionFactory } = await import('../../src/discovery/links.js');
-    const devA = await createDevice('192.168.50.1', 'sw-01', 'switch');
-    await createDevice('192.168.50.2', 'nas-01', 'nas');
-    // Give the switch a MAC so FDB/LLDP matching works by address too.
-    await t.db.execute('UPDATE devices SET mac = ? WHERE id = ?', ['aa:bb:cc:dd:ee:01', devA]);
-
-    // Scripted fake SNMP: device A exposes one LLDP neighbor (B) and an
-    // interface table with eth0 @ 1000 Mbps.
-    const OID_LOCAL_PORT = '1.0.8802.1.1.2.1.3.7.1.3';
-    const OID_LOCAL_DESCR = '1.0.8802.1.1.2.1.3.7.1.4';
-    const OID_REM_CHASSIS = '1.0.8802.1.1.2.1.4.1.1.5';
-    const OID_REM_PORT = '1.0.8802.1.1.2.1.4.1.1.7';
-    const OID_REM_SYSNAME = '1.0.8802.1.1.2.1.4.1.1.9';
-    const OID_REM_MANADDR = '1.0.8802.1.1.2.1.4.2.1.4';
-    const OID_IF_NAME = '1.3.6.1.2.1.31.1.1.1.1';
-    const OID_IF_HIGH_SPEED = '1.3.6.1.2.1.31.1.1.1.15';
-    const OID_IF_TYPE = '1.3.6.1.2.1.2.2.1.3';
-    const OID_IF_OPER = '1.3.6.1.2.1.2.2.1.8';
-
-    setSnmpSessionFactory(async (ip: string) => {
-      const session = {
-        get(_oids: string[], cb: (err: unknown, vars?: Array<{ value: unknown }>) => void): void {
-          cb(null, [{ value: '' }]);
-        },
-        walk(
-          oid: string,
-          _max: number,
-          feed: (vbs: Array<{ oid: string; value: unknown }>) => void,
-          done: (err: unknown) => void,
-        ): void {
-          if (ip === '192.168.50.1') {
-            if (oid.startsWith(OID_LOCAL_PORT)) feed([{ oid: `${OID_LOCAL_PORT}.1`, value: 'eth0' }]);
-            if (oid.startsWith(OID_LOCAL_DESCR)) feed([{ oid: `${OID_LOCAL_DESCR}.1`, value: 'Ethernet0' }]);
-            if (oid.startsWith(OID_REM_CHASSIS)) feed([{ oid: `${OID_REM_CHASSIS}.0.1.1`, value: 'aa:bb:cc:dd:ee:02' }]);
-            if (oid.startsWith(OID_REM_PORT)) feed([{ oid: `${OID_REM_PORT}.0.1.1`, value: 'port1' }]);
-            if (oid.startsWith(OID_REM_SYSNAME)) feed([{ oid: `${OID_REM_SYSNAME}.0.1.1`, value: 'nas-01' }]);
-            if (oid.startsWith(OID_REM_MANADDR)) {
-              feed([{ oid: `${OID_REM_MANADDR}.0.1.1.1.192.168.50.2`, value: '' }]);
-            }
-            if (oid.startsWith(OID_IF_NAME)) feed([{ oid: `${OID_IF_NAME}.1`, value: 'eth0' }]);
-            if (oid.startsWith(OID_IF_HIGH_SPEED)) feed([{ oid: `${OID_IF_HIGH_SPEED}.1`, value: '1000' }]);
-            if (oid.startsWith(OID_IF_TYPE)) feed([{ oid: `${OID_IF_TYPE}.1`, value: '6' }]);
-            if (oid.startsWith(OID_IF_OPER)) feed([{ oid: `${OID_IF_OPER}.1`, value: '1' }]);
-          }
-          done(null);
-        },
-        close(): void {},
-      };
-      return { session: session as never, close: () => {} };
-    });
-
-    const previous = process.env.SNMP_COMMUNITY;
+    // P2.14: SNMP_COMMUNITY is centralized config, frozen when the shared app
+    // was built (without it). This test builds a dedicated app with SNMP
+    // enabled so the happy path can be exercised end-to-end.
     process.env.SNMP_COMMUNITY = 'public';
+    vi.resetModules();
+    const { createTestApp, loginAsAdmin } = await import('../helpers/testApp.js');
+    const local = await createTestApp();
+    const localAdmin = await loginAsAdmin(local.app);
+    const localHeaders = () => ({ authorization: `Bearer ${localAdmin.accessToken}` });
+    const { setSnmpSessionFactory, resetSnmpSessionFactory } = await import('../../src/discovery/links.js');
     try {
-      const res = await t.app.inject({
+      const sw = await local.app.inject({
+        method: 'POST',
+        url: '/api/devices',
+        headers: localHeaders(),
+        payload: { name: 'sw-01', ip: '192.168.50.1', deviceType: 'switch' },
+      });
+      expect(sw.statusCode).toBe(201);
+      const devA = (JSON.parse(sw.body) as { device: { id: number } }).device.id;
+      const nas = await local.app.inject({
+        method: 'POST',
+        url: '/api/devices',
+        headers: localHeaders(),
+        payload: { name: 'nas-01', ip: '192.168.50.2', deviceType: 'nas' },
+      });
+      expect(nas.statusCode).toBe(201);
+      // Give the switch a MAC so FDB/LLDP matching works by address too.
+      await local.db.execute('UPDATE devices SET mac = ? WHERE id = ?', ['aa:bb:cc:dd:ee:01', devA]);
+
+      // Scripted fake SNMP: device A exposes one LLDP neighbor (B) and an
+      // interface table with eth0 @ 1000 Mbps.
+      const OID_LOCAL_PORT = '1.0.8802.1.1.2.1.3.7.1.3';
+      const OID_LOCAL_DESCR = '1.0.8802.1.1.2.1.3.7.1.4';
+      const OID_REM_CHASSIS = '1.0.8802.1.1.2.1.4.1.1.5';
+      const OID_REM_PORT = '1.0.8802.1.1.2.1.4.1.1.7';
+      const OID_REM_SYSNAME = '1.0.8802.1.1.2.1.4.1.1.9';
+      const OID_REM_MANADDR = '1.0.8802.1.1.2.1.4.2.1.4';
+      const OID_IF_NAME = '1.3.6.1.2.1.31.1.1.1.1';
+      const OID_IF_HIGH_SPEED = '1.3.6.1.2.1.31.1.1.1.15';
+      const OID_IF_TYPE = '1.3.6.1.2.1.2.2.1.3';
+      const OID_IF_OPER = '1.3.6.1.2.1.2.2.1.8';
+
+      setSnmpSessionFactory(async (ip: string) => {
+        const session = {
+          get(_oids: string[], cb: (err: unknown, vars?: Array<{ value: unknown }>) => void): void {
+            cb(null, [{ value: '' }]);
+          },
+          walk(
+            oid: string,
+            _max: number,
+            feed: (vbs: Array<{ oid: string; value: unknown }>) => void,
+            done: (err: unknown) => void,
+          ): void {
+            if (ip === '192.168.50.1') {
+              if (oid.startsWith(OID_LOCAL_PORT)) feed([{ oid: `${OID_LOCAL_PORT}.1`, value: 'eth0' }]);
+              if (oid.startsWith(OID_LOCAL_DESCR)) feed([{ oid: `${OID_LOCAL_DESCR}.1`, value: 'Ethernet0' }]);
+              if (oid.startsWith(OID_REM_CHASSIS)) feed([{ oid: `${OID_REM_CHASSIS}.0.1.1`, value: 'aa:bb:cc:dd:ee:02' }]);
+              if (oid.startsWith(OID_REM_PORT)) feed([{ oid: `${OID_REM_PORT}.0.1.1`, value: 'port1' }]);
+              if (oid.startsWith(OID_REM_SYSNAME)) feed([{ oid: `${OID_REM_SYSNAME}.0.1.1`, value: 'nas-01' }]);
+              if (oid.startsWith(OID_REM_MANADDR)) {
+                feed([{ oid: `${OID_REM_MANADDR}.0.1.1.1.192.168.50.2`, value: '' }]);
+              }
+              if (oid.startsWith(OID_IF_NAME)) feed([{ oid: `${OID_IF_NAME}.1`, value: 'eth0' }]);
+              if (oid.startsWith(OID_IF_HIGH_SPEED)) feed([{ oid: `${OID_IF_HIGH_SPEED}.1`, value: '1000' }]);
+              if (oid.startsWith(OID_IF_TYPE)) feed([{ oid: `${OID_IF_TYPE}.1`, value: '6' }]);
+              if (oid.startsWith(OID_IF_OPER)) feed([{ oid: `${OID_IF_OPER}.1`, value: '1' }]);
+            }
+            done(null);
+          },
+          close(): void {},
+        };
+        return { session: session as never, close: () => {} };
+      });
+
+      const res = await local.app.inject({
         method: 'POST',
         url: '/api/topology/discover-links',
-        headers: headers(),
+        headers: localHeaders(),
       });
       expect(res.statusCode).toBe(202);
       const { jobId } = JSON.parse(res.body) as { jobId: string };
@@ -637,10 +706,10 @@ describe('topology API', () => {
       let created = 0;
       for (let i = 0; i < 40; i++) {
         await new Promise((r) => setTimeout(r, 50));
-        const job = await t.app.inject({
+        const job = await local.app.inject({
           method: 'GET',
           url: `/api/topology/discover-links/${jobId}`,
-          headers: headers(),
+          headers: localHeaders(),
         });
         const body = JSON.parse(job.body) as { status: string; created: number; lldp: number; error: string | null };
         status = body.status;
@@ -651,7 +720,7 @@ describe('topology API', () => {
       expect(created).toBeGreaterThanOrEqual(1);
 
       // The discovered edge must exist with a non-null speed (P2-6).
-      const edges = await t.db.query<{ source_interface: string; speed_mbps: number | null }>(
+      const edges = await local.db.query<{ source_interface: string; speed_mbps: number | null }>(
         `SELECT source_interface, speed_mbps FROM topology_edges WHERE kind IN ('lldp','snmp')`,
       );
       expect(edges.length).toBeGreaterThanOrEqual(1);
@@ -660,7 +729,7 @@ describe('topology API', () => {
       expect(edges[0]!.speed_mbps).toBe(1000);
 
       // Interfaces were persisted for the switch node (P2-6) with speed.
-      const ifaces = await t.db.query<{ name: string; speed_mbps: number | null }>(
+      const ifaces = await local.db.query<{ name: string; speed_mbps: number | null }>(
         'SELECT name, speed_mbps FROM topology_interfaces WHERE name = ? AND speed_mbps = ?',
         ['eth0', 1000],
       );
@@ -669,15 +738,16 @@ describe('topology API', () => {
       // A second POST while running (or immediately after) is rejected with
       // 409 discovery_in_progress only while running — here we just ensure the
       // job endpoint 404s for unknown ids.
-      const missing = await t.app.inject({
+      const missing = await local.app.inject({
         method: 'GET',
         url: '/api/topology/discover-links/nope',
-        headers: headers(),
+        headers: localHeaders(),
       });
       expect(missing.statusCode).toBe(404);
     } finally {
-      process.env.SNMP_COMMUNITY = previous;
+      delete process.env.SNMP_COMMUNITY;
       resetSnmpSessionFactory();
+      await local.close();
     }
   });
 

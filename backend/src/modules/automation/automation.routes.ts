@@ -70,8 +70,13 @@ export async function automationRoutes(app: FastifyInstance): Promise<void> {
     const params = idParam.parse(request.params);
     const record = await automation.get(params.id);
     if (!record) return reply.code(404).send({ error: 'automation not found' });
-    // Dry-run: validate structure by re-running validation
-    await auditRequest(app, request, 'automation.test', 'automation', params.id);
-    return reply.send({ ok: true, message: 'структура сценария корректна' });
+    // P2.7: real dry-run — evaluates the trigger/condition against live data
+    // without executing actions or persisting a run.
+    const result = await automation.dryRun(params.id);
+    if (!result.ok) return reply.code(400).send({ error: result.message });
+    await auditRequest(app, request, 'automation.test', 'automation', params.id, {
+      conditionMet: result.conditionMet,
+    });
+    return reply.send({ ok: true, conditionMet: result.conditionMet, message: result.message });
   });
 }

@@ -46,7 +46,7 @@ export class EventsService {
     return event;
   }
 
-  async list(limit = 100, sinceId?: string): Promise<DomainEvent[]> {
+  async list(limit = 100, sinceId?: string, offset = 0): Promise<DomainEvent[]> {
     const rows = await this.db.query<{
       id: number;
       type: string;
@@ -57,10 +57,12 @@ export class EventsService {
       data: string;
       created_at: string;
     }>(
+      // P2.17: offset pagination for browsing history; `sinceId` remains the
+      // fast path for the WS live-feed tailing.
       sinceId
-        ? 'SELECT id, type, severity, source_type, source_id, message, data, created_at FROM events WHERE id > ? ORDER BY id DESC LIMIT ?'
-        : 'SELECT id, type, severity, source_type, source_id, message, data, created_at FROM events ORDER BY id DESC LIMIT ?',
-      sinceId ? [Number(sinceId), limit] : [limit],
+        ? 'SELECT id, type, severity, source_type, source_id, message, data, created_at FROM events WHERE id > ? ORDER BY id DESC LIMIT ? OFFSET ?'
+        : 'SELECT id, type, severity, source_type, source_id, message, data, created_at FROM events ORDER BY id DESC LIMIT ? OFFSET ?',
+      sinceId ? [Number(sinceId), limit, offset] : [limit, offset],
     );
     return rows.map((r) => ({
       id: String(r.id),
@@ -77,6 +79,13 @@ export class EventsService {
   async latest(): Promise<number> {
     const row = await this.db.queryOne<{ max: number }>('SELECT COALESCE(MAX(id), 0) AS max FROM events');
     return Number(row?.max ?? 0);
+  }
+
+  /** P2.17: purge events older than `days`, returning how many were removed. */
+  async purgeOlderThan(days: number): Promise<number> {
+    const cutoff = new Date(Date.now() - days * 24 * 3600 * 1000).toISOString();
+    const result = await this.db.execute('DELETE FROM events WHERE created_at < ?', [cutoff]);
+    return result.changes;
   }
 }
 

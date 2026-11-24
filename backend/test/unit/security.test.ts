@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { encryptSecret, decryptSecret, encryptJson, decryptJson } from '../../src/security/encryption.js';
 import { isBlockedTarget, assertSafeUrl } from '../../src/security/ssrf.js';
-import { hasPermission } from '../../src/security/rbac.js';
+import { hasPermission, PERMISSIONS } from '../../src/security/rbac.js';
 import { signAccessToken, verifyAccessToken } from '../../src/security/jwt.js';
 
 describe('AES-256-GCM secrets', () => {
@@ -61,6 +61,39 @@ describe('RBAC', () => {
     expect(hasPermission('operator', 'users:manage')).toBe(false);
     expect(hasPermission('admin', 'users:manage')).toBe(true);
     expect(hasPermission(undefined, 'devices:read')).toBe(false);
+  });
+
+  it('lists exactly the permissions the routes actually use (P2.15)', () => {
+    // Every permission in the table must be requested by at least one route —
+    // unused entries (auth:login, system:manage) were removed, not forgotten.
+    expect(Object.keys(PERMISSIONS).sort()).toEqual(
+      [
+        'alerts:ack',
+        'alerts:manage',
+        'alerts:read',
+        'audit:read',
+        'automation:manage',
+        'automation:read',
+        'devices:delete',
+        'devices:read',
+        'devices:write',
+        'discovery:run',
+        'docker:control',
+        'docker:hosts:manage',
+        'docker:read',
+        'events:read',
+        'monitoring:manage',
+        'monitoring:read',
+        'storage:read',
+        'system:read',
+        'topology:read',
+        'topology:write',
+        'users:manage',
+      ].sort(),
+    );
+    // The removed permissions must be gone.
+    expect(PERMISSIONS).not.toHaveProperty('auth:login');
+    expect(PERMISSIONS).not.toHaveProperty('system:manage');
   });
 });
 
