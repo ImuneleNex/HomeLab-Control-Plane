@@ -1,6 +1,7 @@
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { LogController, type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
+import websocket from '@fastify/websocket';
 import { ZodError } from 'zod';
 
 /**
@@ -23,6 +24,7 @@ import type { Db } from './db/index.js';
 import type { EventBus } from './bus/eventBus.js';
 import type { Container } from './types.js';
 import authPlugin from './plugins/auth.js';
+import { resolveClientIp } from './security/clientIp.js';
 import { authRoutes } from './modules/auth/auth.routes.js';
 import { userRoutes } from './modules/users/users.routes.js';
 import { deviceRoutes } from './modules/devices/devices.routes.js';
@@ -53,8 +55,18 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const app = Fastify({
     loggerInstance: logger as never,
     bodyLimit: 2 * 1024 * 1024,
-    trustProxy: cfg.TRUSTED_PROXY ? true : false,
-    disableRequestLogging: false,
+    // Never trust proxy headers implicitly — client IP is resolved explicitly
+    // from X-Forwarded-For only when the socket peer is a configured proxy
+    // (see security/clientIp.ts, P1.1). Otherwise request.ip is always the
+    // real TCP peer and a spoofed header cannot bypass rate limits or forge
+    // audit IPs.
+    trustProxy: false,
+    // WebSocket auth travels in the first message (P1.7); the URL carries no
+    // token, but skip logging the upgrade request path anyway to avoid any
+    // token-in-query leakage into the logs.
+    logController: new LogController({
+      disableRequestLogging: (req) => /^\/api\/ws/.test(req.url),
+    }),
   }) as unknown as FastifyInstance;
 
   // Shared context
@@ -90,9 +102,16 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     global: false,
     max: 20,
     timeWindow: '1 minute',
+    // Key every per-route limit by the resolved client IP (P1.1): the real
+    // peer, or the last X-Forwarded-For hop when the peer is trusted.
+    keyGenerator: (request) => resolveClientIp(request),
   });
 
   await app.register(authPlugin);
+
+  // WebSocket support is registered at the root so the upgrade handler and
+  // the `injectWS` test helper are available on the whole instance.
+  await app.register(websocket, { options: { maxPayload: 128 * 1024 } });
 
   // Error handling MUST be registered before routes: Fastify child contexts
   // (one per `register` plugin) capture the parent's error handler at

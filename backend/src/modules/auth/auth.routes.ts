@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { AuthService } from './auth.service.js';
 import { auditRequest, authUser } from '../../plugins/auth.js';
+import { resolveClientIp } from '../../security/clientIp.js';
 import { getConfig } from '../../config.js';
 
 const loginSchema = z.object({
@@ -22,15 +23,19 @@ const refreshSchema = z.object({
 export async function authRoutes(app: FastifyInstance): Promise<void> {
   const auth = new AuthService(app.db);
 
-  // Per-route rate limiting (brute-force protection).
+  // Per-route rate limiting (brute-force / token-spray protection).
   const limited = { config: { rateLimit: { max: 5, timeWindow: '1 minute' } } };
+  const refreshLimited = { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } };
+  const logoutLimited = { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } };
+
+  const meta = (request: FastifyRequest) => ({
+    ip: resolveClientIp(request),
+    userAgent: request.headers['user-agent'] ?? '',
+  });
 
   app.post('/api/auth/login', limited, async (request, reply) => {
     const body = loginSchema.parse(request.body);
-    const result = await auth.login(body.username, body.password, {
-      ip: request.ip,
-      userAgent: request.headers['user-agent'] ?? '',
-    });
+    const result = await auth.login(body.username, body.password, meta(request));
     await auditRequest(app, request, 'auth.login', 'user', result.user.id);
     return reply.send(result);
   });
@@ -42,17 +47,14 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     return reply.code(201).send(result);
   });
 
-  app.post('/api/auth/refresh', async (request, reply) => {
+  app.post('/api/auth/refresh', refreshLimited, async (request, reply) => {
     const body = refreshSchema.parse(request.body);
-    const result = await auth.refresh(body.refreshToken, {
-      ip: request.ip,
-      userAgent: request.headers['user-agent'] ?? '',
-    });
+    const result = await auth.refresh(body.refreshToken, meta(request));
     await auditRequest(app, request, 'auth.refresh', 'user', result.user.id);
     return reply.send(result);
   });
 
-  app.post('/api/auth/logout', async (request, reply) => {
+  app.post('/api/auth/logout', logoutLimited, async (request, reply) => {
     const body = refreshSchema.parse(request.body);
     await auth.logout(body.refreshToken);
     await auditRequest(app, request, 'auth.logout', 'user', request.user?.id);

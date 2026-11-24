@@ -221,9 +221,9 @@ export const api = {
 
   // docker
   dockerHosts: () => request<{ hosts: DockerHost[] }>('/api/docker/hosts'),
-  createDockerHost: (h: { name: string; description?: string; host: string; port?: number; protocol?: string; enabled?: boolean }) =>
+  createDockerHost: (h: { name: string; description?: string; host: string; port?: number; protocol?: string; tlsRejectUnauthorized?: boolean; enabled?: boolean }) =>
     request<{ host: DockerHost }>('/api/docker/hosts', { method: 'POST', body: h }),
-  updateDockerHost: (id: number, h: Partial<{ name: string; host: string; port: number; protocol: string; enabled: boolean }>) =>
+  updateDockerHost: (id: number, h: Partial<{ name: string; host: string; port: number; protocol: string; tlsRejectUnauthorized: boolean; enabled: boolean }>) =>
     request<{ host: DockerHost }>(`/api/docker/hosts/${id}`, { method: 'PUT', body: h }),
   deleteDockerHost: (id: number) => request<{ ok: boolean }>(`/api/docker/hosts/${id}`, { method: 'DELETE' }),
   testDockerHost: (id: number) => request<Record<string, unknown>>(`/api/docker/hosts/${id}/test`, { method: 'POST' }),

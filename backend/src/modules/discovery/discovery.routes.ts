@@ -34,15 +34,20 @@ export async function discoveryRoutes(app: FastifyInstance): Promise<void> {
     async (request, reply) => reply.send(scanner.capabilities()),
   );
 
-  app.post('/api/discovery/scan', { preHandler: app.requirePerm('discovery:run') }, async (request, reply) => {
-    const body = scanSchema.parse(request.body ?? {});
-    const targets = body.subnets ?? subnets();
-    const cfg = getConfig();
-    const user = authUser(request);
-    const runId = await startScan(app, targets, body.snmp ?? false, user.id);
-    await auditRequest(app, request, 'discovery.scan', 'discovery', runId, { subnets: targets });
-    return reply.code(202).send({ runId, status: 'running', subnets: targets });
-  });
+  app.post(
+    '/api/discovery/scan',
+    // Heavy, network-touching operation: throttle per client (P1.2).
+    { preHandler: app.requirePerm('discovery:run'), config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      const body = scanSchema.parse(request.body ?? {});
+      const targets = body.subnets ?? subnets();
+      const cfg = getConfig();
+      const user = authUser(request);
+      const runId = await startScan(app, targets, body.snmp ?? false, user.id);
+      await auditRequest(app, request, 'discovery.scan', 'discovery', runId, { subnets: targets });
+      return reply.code(202).send({ runId, status: 'running', subnets: targets });
+    },
+  );
 
   app.get('/api/discovery/runs', { preHandler: app.requirePerm('devices:read') }, async (request, reply) => {
     const q = z.object({ limit: z.coerce.number().int().min(1).max(100).default(25) }).parse(request.query);

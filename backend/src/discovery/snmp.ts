@@ -1,4 +1,5 @@
 import { logger } from '../logger.js';
+import { isBlockedTarget } from '../security/ssrf.js';
 
 export interface SnmpFacts {
   sysName: string;
@@ -32,6 +33,13 @@ export class SnmpProbe {
 
   async probe(ip: string): Promise<SnmpFacts | null> {
     if (!this.opts.enabled) return null;
+    // SSRF guard (P1.4): loopback / link-local / metadata targets are never
+    // probed, even though private ranges are a product feature.
+    const guard = isBlockedTarget(ip);
+    if (guard.blocked) {
+      logger.warn({ ip, reason: guard.reason }, 'blocked snmp probe target');
+      return null;
+    }
     try {
       const snmp = await import('net-snmp');
       const session = this.createSession(snmp, ip) as unknown as {

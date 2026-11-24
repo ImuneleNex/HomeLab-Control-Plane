@@ -3,6 +3,7 @@ import type { Db } from '../../db/index.js';
 import { nowIso } from '../../db/index.js';
 import { hashPassword, verifyPassword, hashToken } from '../../security/password.js';
 import { signAccessToken } from '../../security/jwt.js';
+import { invalidateUserSession } from '../../security/userSession.js';
 import { isRole, type Role } from '../../security/rbac.js';
 import { getConfig } from '../../config.js';
 import { logger } from '../../logger.js';
@@ -106,13 +107,14 @@ export class AuthService {
       revoked: number;
       username: string;
       role: string;
+      is_active: number;
     }>(
-      `SELECT rt.id, rt.user_id, rt.expires_at, rt.revoked, u.username, u.role
+      `SELECT rt.id, rt.user_id, rt.expires_at, rt.revoked, u.username, u.role, u.is_active
        FROM refresh_tokens rt JOIN users u ON u.id = rt.user_id
        WHERE rt.token_hash = ?`,
       [tokenHash],
     );
-    if (!row || row.revoked || Date.parse(row.expires_at) < Date.now()) {
+    if (!row || row.revoked || Date.parse(row.expires_at) < Date.now() || !row.is_active) {
       const err = new Error('Invalid or expired refresh token') as Error & {
         statusCode?: number;
         code?: string;
@@ -144,17 +146,26 @@ export class AuthService {
       ]);
     });
     const user = await this.getUser(row.user_id);
+    const epoch = await this.tokenEpoch(row.user_id);
     return {
-      accessToken: signAccessToken({ id: row.user_id, username: row.username, role: row.role as Role }),
+      accessToken: signAccessToken({ id: row.user_id, username: row.username, role: row.role as Role, epoch }),
       refreshToken: newRefresh,
       user: user!,
     };
   }
 
   async logout(rawToken: string): Promise<void> {
-    await this.db.execute('UPDATE refresh_tokens SET revoked = 1 WHERE token_hash = ?', [
-      hashToken(rawToken),
-    ]);
+    const tokenHash = hashToken(rawToken);
+    const row = await this.db.queryOne<{ user_id: number }>(
+      'SELECT user_id FROM refresh_tokens WHERE token_hash = ?',
+      [tokenHash],
+    );
+    await this.db.execute('UPDATE refresh_tokens SET revoked = 1 WHERE token_hash = ?', [tokenHash]);
+    // Bumping token_epoch invalidates every outstanding access token (P1.3).
+    if (row) {
+      await this.db.execute('UPDATE users SET token_epoch = token_epoch + 1 WHERE id = ?', [row.user_id]);
+      invalidateUserSession(this.db, Number(row.user_id));
+    }
   }
 
   async getUser(id: number): Promise<PublicUser | undefined> {
@@ -175,7 +186,8 @@ export class AuthService {
 
   private async issueTokens(userId: number, username: string, role: Role): Promise<AuthResult> {
     const cfg = getConfig();
-    const accessToken = signAccessToken({ id: userId, username, role });
+    const epoch = await this.tokenEpoch(userId);
+    const accessToken = signAccessToken({ id: userId, username, role, epoch });
     const refresh = randomBytes(REFRESH_BYTES).toString('base64url');
     await this.db.execute(
       `INSERT INTO refresh_tokens (user_id, token_hash, expires_at, created_at, created_ip, user_agent)
@@ -191,6 +203,14 @@ export class AuthService {
     );
     const user = await this.getUser(userId);
     return { accessToken, refreshToken: refresh, user: user! };
+  }
+
+  private async tokenEpoch(userId: number): Promise<number> {
+    const row = await this.db.queryOne<{ token_epoch: number }>(
+      'SELECT token_epoch FROM users WHERE id = ?',
+      [userId],
+    );
+    return Number(row?.token_epoch ?? 0);
   }
 
   private toPublic(row: {

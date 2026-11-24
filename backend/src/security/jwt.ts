@@ -6,6 +6,8 @@ export interface AccessTokenPayload {
   sub: string;
   username: string;
   role: string;
+  /** per-user token generation counter — logout bumps it to revoke access tokens (P1.3) */
+  epoch: number;
   /** token id for revocation checks */
   jti: string;
   type: 'access';
@@ -17,6 +19,7 @@ export function signAccessToken(user: {
   id: number | bigint;
   username: string;
   role: string;
+  epoch?: number;
 }): string {
   const cfg = getConfig();
   return jwt.sign(
@@ -24,6 +27,7 @@ export function signAccessToken(user: {
       sub: String(user.id),
       username: user.username,
       role: user.role,
+      epoch: user.epoch ?? 0,
       type: 'access',
       jti: cryptoRandom(),
     },

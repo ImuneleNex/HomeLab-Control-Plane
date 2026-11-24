@@ -124,8 +124,8 @@ laptop | smartphone | printer | ap | iot | camera | vm | unknown`. Тип реб
 | Метод | Путь | Описание |
 |---|---|---|
 | GET | `/api/docker/hosts` | `{hosts}` |
-| POST | `/api/docker/hosts` | `{name, description?, host, port?, protocol?, tlsCa?, tlsCert?, tlsKey?, enabled?}` → 201 |
-| PUT | `/api/docker/hosts/:id` | обновление (секреты шифруются AES-256-GCM) |
+| POST | `/api/docker/hosts` | `{name, description?, host, port?, protocol?, tlsCa?, tlsCert?, tlsKey?, tlsRejectUnauthorized?, enabled?}` → 201 |
+| PUT | `/api/docker/hosts/:id` | обновление (секреты шифруются AES-256-GCM; `tlsRejectUnauthorized` по умолчанию `true`) |
 | DELETE | `/api/docker/hosts/:id` | `{ok}` |
 | POST | `/api/docker/hosts/:id/test` | проверка соединения |
 | GET | `/api/docker/hosts/:id/containers?all=` | `{host, containers}` |
@@ -138,6 +138,15 @@ laptop | smartphone | printer | ap | iot | camera | vm | unknown`. Тип реб
 | GET | `/api/docker/hosts/:id/volumes` | `{volumes}` |
 | GET | `/api/docker/hosts/:id/networks` | `{networks}` |
 | GET | `/api/docker/hosts/:id/info` | `{info}` — версия, ОС, CPU, память |
+
+`cid` — hex-идентификатор контейнера (12–64 символов) либо имя контейнера
+(`[a-zA-Z0-9][a-zA-Z0-9_.-]*`); любой другой формат → 400.
+
+`protocol: 'socket'` — `host` должен быть абсолютным путём без сегментов `..`
+(например `/var/run/docker.sock`).
+
+Проверка TLS-сертификата хоста (`tlsRejectUnauthorized`) включена по умолчанию;
+передайте `tlsRejectUnauthorized: false` при самоподписанных сертификатах.
 
 ## Мониторинг
 

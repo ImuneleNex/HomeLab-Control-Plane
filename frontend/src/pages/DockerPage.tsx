@@ -213,6 +213,8 @@ function DockerHostFormModal({ onClose, onSaved }: { onClose: () => void; onSave
   const [host, setHost] = useState('');
   const [port, setPort] = useState('2375');
   const [protocol, setProtocol] = useState<'tcp' | 'tls' | 'socket'>('tcp');
+  // P1.5: verify the TLS certificate chain by default; uncheck for self-signed.
+  const [rejectUnauthorized, setRejectUnauthorized] = useState(true);
   const [busy, setBusy] = useState(false);
 
   async function save() {
@@ -223,6 +225,7 @@ function DockerHostFormModal({ onClose, onSaved }: { onClose: () => void; onSave
         host,
         port: Number(port),
         protocol,
+        ...(protocol === 'tls' ? { tlsRejectUnauthorized: rejectUnauthorized } : {}),
       });
       toast.ok('Docker хост добавлен');
       onSaved(res.host.id);
@@ -262,8 +265,19 @@ function DockerHostFormModal({ onClose, onSaved }: { onClose: () => void; onSave
           </select>
         </div>
       </div>
+      {protocol === 'tls' && (
+        <label style={{ display: 'block', marginTop: 8 }}>
+          <input
+            type="checkbox"
+            checked={rejectUnauthorized}
+            onChange={(e) => setRejectUnauthorized(e.target.checked)}
+          />{' '}
+          Проверять сертификат (TLS)
+        </label>
+      )}
       <div className="small muted" style={{ marginTop: 12 }}>
-        Для TLS укажите CA, сертификат и ключ после добавления хоста.
+        Для TLS укажите CA, сертификат и ключ после добавления хоста. Отключите
+        проверку сертификата только для самоподписанных сертификатов.
       </div>
     </Modal>
   );

@@ -26,12 +26,15 @@ export function useEvents(): UseEventsResult {
       const token = getAccessToken();
       if (!token) return;
       const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      const ws = new WebSocket(`${proto}://${window.location.host}/api/ws?token=${encodeURIComponent(token)}`);
+      // P1.7: the JWT is sent as the FIRST message, never in the URL/query —
+      // so it cannot leak into proxy or application request logs.
+      const ws = new WebSocket(`${proto}://${window.location.host}/api/ws`);
       wsRef.current = ws;
 
       ws.onopen = () => {
         setConnected(true);
         retryMs = 1000;
+        ws.send(JSON.stringify({ type: 'auth', token }));
       };
       ws.onclose = () => {
         setConnected(false);

@@ -59,12 +59,14 @@ everything in one place.
 ### Security
 
 - Passwords: scrypt with salt (`crypto.scrypt`).
-- JWT access tokens (short TTL) with refresh-token rotation.
+- JWT access tokens (short TTL) with refresh-token rotation; logout revokes
+  outstanding access tokens (per-user token epoch).
 - RBAC on every route (401 — not authenticated, 403 — insufficient permissions).
 - Secrets (Telegram tokens, TLS keys) encrypted with AES-256-GCM at rest.
-- SSRF protection for outbound requests (localhost/private addresses are blocked).
-- Full input validation (zod), rate limiting on login.
-- Complete audit log of user actions.
+- SSRF protection for outbound requests (loopback/link-local/metadata blocked;
+  private ranges are a product feature for home networks).
+- Full input validation (zod), rate limiting on login and sensitive routes.
+- Complete audit log of user actions with spoof-proof client IPs.
 - Details in [SECURITY.md](SECURITY.md).
 
 ### Quick start (Docker Compose)
@@ -202,12 +204,15 @@ MIT
 ## Безопасность
 
 - Пароли: scrypt с солью (`crypto.scrypt`).
-- JWT access-токен (короткий TTL) + ротация refresh-токенов.
+- JWT access-токен (короткий TTL) + ротация refresh-токенов; logout гасит
+  все выданные access-токены (per-user token epoch).
 - RBAC на каждом маршруте (401 — не авторизован, 403 — нет прав).
 - Секреты (Telegram-токены, TLS-ключи) шифруются AES-256-GCM на хранении.
-- SSRF-защита исходящих запросов (localhost/private-адреса блокируются).
-- Валидация всех входных данных (zod), rate-limit на логин.
-- Полный журнал аудита действий пользователей.
+- SSRF-защита исходящих запросов (блокируются loopback/link-local/metadata;
+  private-диапазоны — функция продукта для домашней сети).
+- Валидация всех входных данных (zod), rate-limit на логин и чувствительных
+  маршрутах.
+- Полный журнал аудита действий пользователей с защитой от подделки IP.
 - Подробности — в [SECURITY.md](SECURITY.md).
 
 ## Быстрый старт (Docker Compose)

@@ -1,6 +1,8 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import fp from 'fastify-plugin';
 import { verifyAccessToken } from '../security/jwt.js';
+import { loadSessionUser } from '../security/userSession.js';
+import { resolveClientIp } from '../security/clientIp.js';
 import { hasPermission, type Permission, type Role } from '../security/rbac.js';
 
 export interface AuthUser {
@@ -18,6 +20,11 @@ declare module 'fastify' {
 /**
  * Authentication plugin: parses and verifies the Bearer JWT on every request.
  * Adds `request.user` and helper hooks: requireAuth / requirePerm.
+ *
+ * The JWT is only treated as a signed identity claim. Role, `is_active` and
+ * the token-generation counter (`token_epoch`) are re-checked against the DB
+ * (cached 30 s), so a deactivated user or a token invalidated by logout stops
+ * working immediately (P1.3).
  */
 export default fp(async (app: FastifyInstance) => {
   app.decorateRequest('user', undefined);
@@ -31,10 +38,16 @@ export default fp(async (app: FastifyInstance) => {
     const token = header.slice(7);
     try {
       const payload = verifyAccessToken(token);
+      const userId = Number(payload.sub);
+      const session = await loadSessionUser(app.db, userId);
+      if (!session || !session.isActive || session.epoch !== Number(payload.epoch ?? 0)) {
+        request.user = undefined;
+        return;
+      }
       request.user = {
-        id: Number(payload.sub),
-        username: payload.username,
-        role: payload.role as Role,
+        id: userId,
+        username: session.username,
+        role: session.role as Role,
       };
     } catch {
       request.user = undefined;
@@ -84,10 +97,10 @@ declare module 'fastify' {
   }
 }
 
-/** Attach request context for audit logging. */
+/** Attach request context for audit logging (client IP resolved per P1.1). */
 export function requestContext(request: FastifyRequest) {
   return {
-    ip: request.ip,
+    ip: resolveClientIp(request),
     userAgent: request.headers['user-agent'] ?? '',
   };
 }
@@ -113,7 +126,7 @@ export async function auditRequest(
     action,
     resourceType,
     resourceId: resourceId === undefined ? undefined : String(resourceId),
-    ip: request.ip,
+    ip: resolveClientIp(request),
     userAgent: request.headers['user-agent'],
     details,
   });

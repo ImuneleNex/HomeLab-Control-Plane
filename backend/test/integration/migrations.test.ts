@@ -125,6 +125,13 @@ describe('database migrations', () => {
     expect(ifaceIdx).toContain('uq_topology_interfaces_node_name');
   });
 
+  it(`adds P1 security columns (004) (${driver})`, async () => {
+    const userCols = await columnNames(db, 'users');
+    expect(userCols).toContain('token_epoch');
+    const hostCols = await columnNames(db, 'docker_hosts');
+    expect(hostCols).toContain('tls_reject_unauthorized');
+  });
+
   it(`is idempotent on a second run (${driver})`, async () => {
     const again = await runMigrations(db, driver);
     expect(again).toEqual([]);
@@ -136,6 +143,7 @@ describe('database migrations', () => {
       { version: 1, name: 'init' },
       { version: 2, name: 'topology_upgrade' },
       { version: 3, name: 'topology_fixes' },
+      { version: 4, name: 'security' },
     ]);
   });
 });
@@ -144,14 +152,19 @@ describe('migration rollback (down scripts)', () => {
   it(`reverses the topology fixes schema on rollback (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
-    await rollbackLast(db, driver);
+    await rollbackLast(db, driver); // 004
+    await rollbackLast(db, driver); // 003
 
-    // Marker for 003 is gone.
+    // Markers for 004 and 003 are gone.
     const rows = await db.query<{ version: number }>('SELECT version FROM schema_migrations');
     expect(rows).toEqual([
       { version: 1 },
       { version: 2 },
     ]);
+
+    // Columns added by 004 are dropped.
+    expect(await columnNames(db, 'users')).not.toContain('token_epoch');
+    expect(await columnNames(db, 'docker_hosts')).not.toContain('tls_reject_unauthorized');
 
     // Columns added by 003 are dropped.
     const nodeCols = await columnNames(db, 'topology_nodes');
@@ -170,6 +183,7 @@ describe('migration rollback (down scripts)', () => {
   it(`reverses the topology upgrade schema on a second rollback (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 004
     await rollbackLast(db, driver); // 003
     await rollbackLast(db, driver); // 002
 
@@ -203,15 +217,17 @@ describe('migration rollback (down scripts)', () => {
   it(`re-applies rolled back migrations cleanly (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 004
     await rollbackLast(db, driver); // 003
     await rollbackLast(db, driver); // 002
 
     const applied = await runMigrations(db, driver);
-    expect(applied).toEqual(['2_topology_upgrade', '3_topology_fixes']);
+    expect(applied).toEqual(['2_topology_upgrade', '3_topology_fixes', '4_security']);
 
     const nodeCols = await columnNames(db, 'topology_nodes');
     expect(nodeCols).toContain('hidden');
     expect(await indexNames(db, 'topology_nodes')).toContain('uq_topology_nodes_device');
+    expect(await columnNames(db, 'users')).toContain('token_epoch');
 
     await db.close();
   });
@@ -219,6 +235,7 @@ describe('migration rollback (down scripts)', () => {
   it(`rolls back the full schema to an empty database (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 004
     await rollbackLast(db, driver); // 003
     await rollbackLast(db, driver); // 002
     await rollbackLast(db, driver); // 001

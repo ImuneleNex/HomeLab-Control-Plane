@@ -182,6 +182,72 @@ describe('docker hosts API', () => {
     expect(res.statusCode).toBe(403);
   });
 
+  it('rejects container ids with path traversal (P1.5)', async () => {
+    const res = await t.app.inject({
+      method: 'GET',
+      url: `/api/docker/hosts/${hostId}/containers/..%2F..%2Fetc%2Fpasswd`,
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    expect(res.statusCode).toBe(400);
+    const body = JSON.parse(res.body) as { error: string };
+    expect(body.error).toBe('validation_error');
+  });
+
+  it('accepts a valid hex container id (P1.5)', async () => {
+    const res = await t.app.inject({
+      method: 'GET',
+      url: `/api/docker/hosts/${hostId}/containers/abc123def456`,
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
+  it('rejects a socket path containing .. segments (P1.5)', async () => {
+    const res = await t.app.inject({
+      method: 'POST',
+      url: '/api/docker/hosts',
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+      payload: { name: 'Traversal', host: '../../etc/passwd', protocol: 'socket' },
+    });
+    expect(res.statusCode).toBe(400);
+  });
+
+  it('accepts an absolute socket path (P1.5)', async () => {
+    const res = await t.app.inject({
+      method: 'POST',
+      url: '/api/docker/hosts',
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+      payload: { name: 'Local', host: '/var/run/docker.sock', protocol: 'socket' },
+    });
+    expect(res.statusCode).toBe(201);
+  });
+
+  it('defaults tlsRejectUnauthorized to true and allows opt-out (P1.5)', async () => {
+    const strict = await t.app.inject({
+      method: 'POST',
+      url: '/api/docker/hosts',
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+      payload: { name: 'TLSStrict', host: '192.168.1.10', port: 2376, protocol: 'tls' },
+    });
+    expect(strict.statusCode).toBe(201);
+    expect((JSON.parse(strict.body) as { host: { tlsRejectUnauthorized: boolean } }).host.tlsRejectUnauthorized).toBe(true);
+
+    const lax = await t.app.inject({
+      method: 'POST',
+      url: '/api/docker/hosts',
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+      payload: {
+        name: 'TLSLax',
+        host: '192.168.1.11',
+        port: 2376,
+        protocol: 'tls',
+        tlsRejectUnauthorized: false,
+      },
+    });
+    expect(lax.statusCode).toBe(201);
+    expect((JSON.parse(lax.body) as { host: { tlsRejectUnauthorized: boolean } }).host.tlsRejectUnauthorized).toBe(false);
+  });
+
   it('denies operators docker host management', async () => {
     const op = await registerUser(t.app, 'dockerop', 'operator');
     const res = await t.app.inject({

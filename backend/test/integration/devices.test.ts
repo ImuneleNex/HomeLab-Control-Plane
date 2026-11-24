@@ -117,6 +117,21 @@ describe('devices API', () => {
     expect(res.statusCode).toBe(400);
   });
 
+  it('escapes LIKE wildcards in search (P1.8)', async () => {
+    await createDevice({ name: 'disk 100%', ip: '192.168.1.60' });
+    await createDevice({ name: 'disk 100x', ip: '192.168.1.61' });
+
+    const res = await t.app.inject({
+      method: 'GET',
+      url: '/api/devices?search=100%25',
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    expect(res.statusCode).toBe(200);
+    const body = JSON.parse(res.body) as { devices: Array<{ name: string }> };
+    expect(body.devices).toHaveLength(1);
+    expect(body.devices[0]!.name).toBe('disk 100%');
+  });
+
   it('deletes a device', async () => {
     const list = await t.app.inject({
       method: 'GET',

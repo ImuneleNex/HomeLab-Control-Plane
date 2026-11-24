@@ -233,6 +233,8 @@ export interface DockerHost {
   host: string;
   port: number;
   protocol: 'tcp' | 'tls' | 'socket';
+  /** Verify the TLS certificate chain (default true); opt-out for self-signed certs. */
+  tlsRejectUnauthorized: boolean;
   enabled: boolean;
   lastOkAt: string | null;
   lastError: string;

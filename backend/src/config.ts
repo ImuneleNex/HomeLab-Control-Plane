@@ -4,56 +4,78 @@ import { z } from 'zod';
  * Centralized, validated configuration loaded from environment variables.
  * All modules read config through this object — never process.env directly.
  */
-const EnvSchema = z.object({
-  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
-  APP_NAME: z.string().default('HomeLab Control Plane'),
-  API_PORT: z.coerce.number().int().min(1).max(65535).default(8080),
-  API_HOST: z.string().default('0.0.0.0'),
+const EnvSchema = z
+  .object({
+    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+    APP_NAME: z.string().default('HomeLab Control Plane'),
+    API_PORT: z.coerce.number().int().min(1).max(65535).default(8080),
+    API_HOST: z.string().default('0.0.0.0'),
 
-  FRONTEND_URL: z.string().url().default('http://localhost:3000'),
+    FRONTEND_URL: z.string().url().default('http://localhost:3000'),
 
-  DB_DRIVER: z.enum(['postgres', 'sqlite']).default('postgres'),
-  DATABASE_URL: z
-    .string()
-    .default('postgres://homelab:homelab@localhost:5432/homelab'),
-  DB_MAX_POOL: z.coerce.number().int().min(1).max(100).default(10),
-  SQLITE_PATH: z.string().default('./data/homelab.db'),
+    DB_DRIVER: z.enum(['postgres', 'sqlite']).default('postgres'),
+    DATABASE_URL: z
+      .string()
+      .default('postgres://homelab:homelab@localhost:5432/homelab'),
+    DB_MAX_POOL: z.coerce.number().int().min(1).max(100).default(10),
+    SQLITE_PATH: z.string().default('./data/homelab.db'),
 
-  REDIS_URL: z.string().optional(),
+    REDIS_URL: z.string().optional(),
 
-  JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters'),
-  JWT_ACCESS_TTL: z.coerce.number().int().default(900),
-  JWT_REFRESH_TTL: z.coerce.number().int().default(2592000),
-  ENCRYPTION_KEY: z
-    .string()
-    .regex(/^[0-9a-fA-F]{64}$/, 'ENCRYPTION_KEY must be 64 hex chars (32 bytes)')
-    .default('0000000000000000000000000000000000000000000000000000000000000000'),
-  ALLOW_REGISTRATION: z
-    .enum(['true', 'false'])
-    .default('false')
-    .transform((v) => v === 'true'),
-  ADMIN_USERNAME: z.string().min(3).default('admin'),
-  ADMIN_PASSWORD: z.string().min(8).default('change-me-strong-password'),
-  TRUSTED_PROXY: z.string().default(''),
+    JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters'),
+    JWT_ACCESS_TTL: z.coerce.number().int().default(900),
+    JWT_REFRESH_TTL: z.coerce.number().int().default(2592000),
+    // Required in every environment — there is no safe default for a master
+    // encryption key (P1.6).
+    ENCRYPTION_KEY: z
+      .string()
+      .regex(/^[0-9a-fA-F]{64}$/, 'ENCRYPTION_KEY must be 64 hex chars (32 bytes)'),
+    ALLOW_REGISTRATION: z
+      .enum(['true', 'false'])
+      .default('false')
+      .transform((v) => v === 'true'),
+    ADMIN_USERNAME: z.string().min(3).default('admin'),
+    ADMIN_PASSWORD: z.string().min(8).default('change-me-strong-password'),
+    TRUSTED_PROXY: z.string().default(''),
 
-  LOG_LEVEL: z
-    .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
-    .default('info'),
-  LOG_PRETTY: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+    LOG_LEVEL: z
+      .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
+      .default('info'),
+    LOG_PRETTY: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
 
-  DISCOVERY_SUBNETS: z.string().default('192.168.1.0/24'),
-  DISCOVERY_PING_TIMEOUT_MS: z.coerce.number().int().min(50).max(5000).default(400),
-  DISCOVERY_CONCURRENCY: z.coerce.number().int().min(1).max(500).default(50),
+    DISCOVERY_SUBNETS: z.string().default('192.168.1.0/24'),
+    DISCOVERY_PING_TIMEOUT_MS: z.coerce.number().int().min(50).max(5000).default(400),
+    DISCOVERY_CONCURRENCY: z.coerce.number().int().min(1).max(500).default(50),
 
-  METRICS_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(14),
-  METRICS_POLL_INTERVAL_MS: z.coerce.number().int().min(1000).default(15000),
+    METRICS_RETENTION_DAYS: z.coerce.number().int().min(1).max(365).default(14),
+    METRICS_POLL_INTERVAL_MS: z.coerce.number().int().min(1000).default(15000),
 
-  ALERT_EVALUATION_INTERVAL_MS: z.coerce.number().int().min(1000).default(15000),
-  TELEGRAM_BOT_TOKEN: z.string().default(''),
-  TELEGRAM_CHAT_ID: z.string().default(''),
+    ALERT_EVALUATION_INTERVAL_MS: z.coerce.number().int().min(1000).default(15000),
+    TELEGRAM_BOT_TOKEN: z.string().default(''),
+    TELEGRAM_CHAT_ID: z.string().default(''),
 
-  DOCKER_SOCKET_PATH: z.string().default('/var/run/docker.sock'),
-});
+    DOCKER_SOCKET_PATH: z.string().default('/var/run/docker.sock'),
+  })
+  .superRefine((data, ctx) => {
+    // A zeroed ENCRYPTION_KEY is a known insecure default — refuse to run
+    // with it in any environment (P1.6).
+    if (/^0+$/.test(data.ENCRYPTION_KEY)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ENCRYPTION_KEY'],
+        message: 'ENCRYPTION_KEY must not be all zeros — generate one with: openssl rand -hex 32',
+      });
+    }
+    // In production the admin password must be set explicitly; the dev
+    // default is a fatal misconfiguration there (P1.6).
+    if (data.NODE_ENV === 'production' && data.ADMIN_PASSWORD === 'change-me-strong-password') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['ADMIN_PASSWORD'],
+        message: 'ADMIN_PASSWORD must be set explicitly in production',
+      });
+    }
+  });
 
 export type Config = z.infer<typeof EnvSchema>;
 

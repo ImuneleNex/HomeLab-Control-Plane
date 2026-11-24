@@ -236,8 +236,12 @@ export class DevicesService {
       params.push(filters.source);
     }
     if (filters.search) {
-      where.push('(name LIKE ? OR ip LIKE ? OR hostname LIKE ? OR mac LIKE ? OR vendor LIKE ?)');
-      const like = `%${filters.search}%`;
+      // Escape LIKE wildcards (% _ and the escape char itself) so a user
+      // search for "100%" matches the literal string, not everything (P1.8).
+      const like = `%${escapeLike(filters.search)}%`;
+      where.push(
+        "(name LIKE ? ESCAPE '\\' OR ip LIKE ? ESCAPE '\\' OR hostname LIKE ? ESCAPE '\\' OR mac LIKE ? ESCAPE '\\' OR vendor LIKE ? ESCAPE '\\')",
+      );
       params.push(like, like, like, like, like);
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
@@ -395,6 +399,11 @@ export class DevicesService {
       }
     }
   }
+}
+
+/** Escape LIKE wildcards so user input matches literally (P1.8). */
+function escapeLike(s: string): string {
+  return s.replace(/[\\%_]/g, (c) => `\\${c}`);
 }
 
 function mapDevice(row: Record<string, unknown>): DeviceRecord {

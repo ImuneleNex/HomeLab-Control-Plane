@@ -1,9 +1,10 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { ManagedHostService } from '../monitoring/hosts.service.js';
 import { MetricsService } from '../monitoring/metrics.service.js';
 import { StorageService } from '../storage/storage.service.js';
 import { EventsService } from '../events/events.service.js';
+import { hashToken } from '../../security/password.js';
 import { logger } from '../../logger.js';
 
 /**
@@ -79,7 +80,18 @@ export async function agentRoutes(app: FastifyInstance): Promise<void> {
     return host;
   }
 
-  app.post('/api/agent/metrics', async (request, reply) => {
+  // Agent ingest endpoints are throttled per token (P1.2), not per IP: a
+  // leaked token must not be able to flood the DB from any network.
+  const tokenKey = (request: FastifyRequest) => {
+    const header = request.headers.authorization ?? request.headers['x-agent-token'];
+    const raw = Array.isArray(header) ? header[0] : header;
+    const token = raw && raw.startsWith('Bearer ') ? raw.slice(7) : (raw ?? '');
+    return `agent:${hashToken(token)}`;
+  };
+  const metricsLimited = { config: { rateLimit: { max: 60, timeWindow: '1 minute', keyGenerator: tokenKey } } };
+  const eventsLimited = { config: { rateLimit: { max: 30, timeWindow: '1 minute', keyGenerator: tokenKey } } };
+
+  app.post('/api/agent/metrics', metricsLimited, async (request, reply) => {
     const host = await authAgent(request);
     const body = metricsPayloadSchema.parse(request.body);
     await metrics.ingest(host.id, body.metrics);
@@ -98,7 +110,7 @@ export async function agentRoutes(app: FastifyInstance): Promise<void> {
     });
   });
 
-  app.post('/api/agent/events', async (request, reply) => {
+  app.post('/api/agent/events', eventsLimited, async (request, reply) => {
     const host = await authAgent(request);
     const body = eventSchema.parse(request.body);
     await events.emit({

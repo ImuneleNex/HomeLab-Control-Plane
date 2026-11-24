@@ -1,4 +1,5 @@
 import Docker from 'dockerode';
+import { normalize } from 'node:path';
 import type { Db } from '../../db/index.js';
 import { nowIso } from '../../db/index.js';
 import { decryptSecret, encryptSecret } from '../../security/encryption.js';
@@ -15,6 +16,8 @@ export interface DockerHostRecord {
   host: string;
   port: number;
   protocol: DockerProtocol;
+  /** Verify the TLS certificate chain (P1.5); defaults to true. */
+  tlsRejectUnauthorized: boolean;
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
@@ -29,6 +32,7 @@ export interface DockerHostInput {
   tlsCa?: string;
   tlsCert?: string;
   tlsKey?: string;
+  tlsRejectUnauthorized?: boolean;
   enabled?: boolean;
 }
 
@@ -40,14 +44,14 @@ export class DockerHostService {
 
   async list(): Promise<DockerHostRecord[]> {
     const rows = await this.db.query<Record<string, unknown>>(
-      'SELECT id, name, description, host, port, protocol, enabled, created_at, updated_at FROM docker_hosts ORDER BY name',
+      'SELECT id, name, description, host, port, protocol, tls_reject_unauthorized, enabled, created_at, updated_at FROM docker_hosts ORDER BY name',
     );
     return rows.map(mapHost);
   }
 
   async get(id: number): Promise<(DockerHostRecord & { tlsCa: string; tlsCert: string; tlsKey: string }) | undefined> {
     const row = await this.db.queryOne<Record<string, unknown>>(
-      'SELECT id, name, description, host, port, protocol, tls_ca, tls_cert, tls_key, enabled, created_at, updated_at FROM docker_hosts WHERE id = ?',
+      'SELECT id, name, description, host, port, protocol, tls_reject_unauthorized, tls_ca, tls_cert, tls_key, enabled, created_at, updated_at FROM docker_hosts WHERE id = ?',
       [id],
     );
     if (!row) return undefined;
@@ -64,8 +68,9 @@ export class DockerHostService {
     const now = nowIso();
     const rows = await this.db.query<{ id: number }>(
       `INSERT INTO docker_hosts
-         (name, description, host, port, protocol, tls_ca, tls_cert, tls_key, enabled, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+         (name, description, host, port, protocol, tls_ca, tls_cert, tls_key,
+          tls_reject_unauthorized, enabled, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
       [
         input.name,
         input.description ?? '',
@@ -75,6 +80,7 @@ export class DockerHostService {
         encryptSecret(input.tlsCa ?? ''),
         encryptSecret(input.tlsCert ?? ''),
         encryptSecret(input.tlsKey ?? ''),
+        input.tlsRejectUnauthorized === false ? 0 : 1,
         input.enabled === false ? 0 : 1,
         byUserId ?? null,
         now,
@@ -101,7 +107,8 @@ export class DockerHostService {
     await this.db.execute(
       `UPDATE docker_hosts SET
          name = ?, description = ?, host = ?, port = ?, protocol = ?,
-         tls_ca = ?, tls_cert = ?, tls_key = ?, enabled = ?, updated_at = ?
+         tls_ca = ?, tls_cert = ?, tls_key = ?, tls_reject_unauthorized = ?,
+         enabled = ?, updated_at = ?
        WHERE id = ?`,
       [
         merged.name,
@@ -112,6 +119,7 @@ export class DockerHostService {
         encryptSecret(patch.tlsCa ?? existing.tlsCa),
         encryptSecret(patch.tlsCert ?? existing.tlsCert),
         encryptSecret(patch.tlsKey ?? existing.tlsKey),
+        merged.tlsRejectUnauthorized === false ? 0 : 1,
         merged.enabled === false ? 0 : 1,
         now,
         id,
@@ -178,7 +186,9 @@ export function buildDockerClient(host: DockerHostRecord & { tlsCa: string; tlsC
           ca: host.tlsCa || undefined,
           cert: host.tlsCert || undefined,
           key: host.tlsKey || undefined,
-          rejectUnauthorized: false, // homelab: self-signed certs are common
+          // P1.5: verify the certificate chain unless the host explicitly
+          // opted out (self-signed certs are common in homelabs).
+          rejectUnauthorized: host.tlsRejectUnauthorized,
         }
       : {}),
   });
@@ -187,13 +197,26 @@ export function buildDockerClient(host: DockerHostRecord & { tlsCa: string; tlsC
 function validateHostInput(input: DockerHostInput): void {
   if (!input.name?.trim()) throw Object.assign(new Error('name is required'), { statusCode: 400 });
   if (!input.host?.trim()) throw Object.assign(new Error('host is required'), { statusCode: 400 });
-  if (input.protocol === 'socket' && !/^[\w/.-]+$/.test(input.host)) {
+  if (input.protocol === 'socket' && !isValidSocketPath(input.host)) {
     throw Object.assign(new Error('invalid socket path'), { statusCode: 400 });
   }
   if (input.protocol !== 'socket') {
     const r = isBlockedTarget(input.host);
     if (r.blocked) throw Object.assign(new Error(`blocked target: ${r.reason}`), { statusCode: 400 });
   }
+}
+
+/**
+ * Socket paths must be absolute and must not contain `..` segments after
+ * normalization (P1.5) — otherwise a crafted path could read/write arbitrary
+ * files via the docker socket. Accepts unix sockets (`/var/run/docker.sock`),
+ * windows named pipes (`\\.\pipe\docker_engine`) and drive-letter paths.
+ */
+function isValidSocketPath(p: string): boolean {
+  if (!p || !/^[a-zA-Z0-9_./\\-]+$/.test(p)) return false;
+  if (!/^(?:\/|[a-zA-Z]:[\\/]|\\\\)/.test(p)) return false;
+  const normalized = normalize(p).replace(/\\/g, '/');
+  return !normalized.split('/').includes('..');
 }
 
 function decryptField(enc: string): string {
@@ -213,6 +236,7 @@ function mapHost(row: Record<string, unknown>): DockerHostRecord {
     host: String(row.host),
     port: Number(row.port),
     protocol: (row.protocol as DockerProtocol) ?? 'tcp',
+    tlsRejectUnauthorized: row.tls_reject_unauthorized !== undefined ? Boolean(row.tls_reject_unauthorized) : true,
     enabled: Boolean(row.enabled),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),

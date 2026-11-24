@@ -13,13 +13,26 @@ const hostSchema = z.object({
   tlsCa: z.string().max(20000).optional(),
   tlsCert: z.string().max(20000).optional(),
   tlsKey: z.string().max(20000).optional(),
+  // TLS certificate verification (P1.5). Default true: self-signed certs
+  // require explicit opt-out per host.
+  tlsRejectUnauthorized: z.boolean().optional(),
   enabled: z.boolean().optional(),
 });
 
 const updateHostSchema = hostSchema.partial();
 
 const idParam = z.object({ id: z.coerce.number().int() });
-const cidParam = z.object({ id: z.coerce.number().int(), cid: z.string().min(1).max(128) });
+// cid (P1.5): either a hex container id (12–64 chars) or a docker container
+// name (alnum + _ . -). Anything else — especially path separators / ".." —
+// would be concatenated into the docker API path, enabling traversal.
+const cidParam = z.object({
+  id: z.coerce.number().int(),
+  cid: z
+    .string()
+    .min(1)
+    .max(128)
+    .regex(/^(?:[0-9a-f]{12,64}|[a-zA-Z0-9][a-zA-Z0-9_.-]*)$/i),
+});
 
 const containerActionSchema = z.object({
   timeout: z.coerce.number().int().min(0).max(120).optional(),

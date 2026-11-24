@@ -364,60 +364,65 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
 
   // ---------- discovery (P2-3: job registry) ----------
 
-  app.post('/api/topology/discover-links', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
-    const cfg = getConfig();
-    const snmp = snmpOptions();
-    if (!snmp.enabled) {
-      return reply.code(400).send({
-        error: 'snmp_disabled',
-        message: 'SNMP не настроен (переменная окружения SNMP_COMMUNITY) — обнаружение связей недоступно',
-      });
-    }
-    pruneJobs();
-    // One discovery at a time: refuse to start a second while one is running.
-    for (const job of JOBS.values()) {
-      if (job.status === 'running') {
-        return reply.code(409).send({
-          error: 'discovery_in_progress',
-          message: 'Обнаружение связей уже выполняется',
-          jobId: job.id,
+  app.post(
+    '/api/topology/discover-links',
+    // Network-touching background job: throttle per client (P1.2).
+    { preHandler: app.requirePerm('topology:write'), config: { rateLimit: { max: 10, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      const cfg = getConfig();
+      const snmp = snmpOptions();
+      if (!snmp.enabled) {
+        return reply.code(400).send({
+          error: 'snmp_disabled',
+          message: 'SNMP не настроен (переменная окружения SNMP_COMMUNITY) — обнаружение связей недоступно',
         });
       }
-    }
-    const jobId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    const job: DiscoverJob = {
-      id: jobId,
-      status: 'running',
-      startedAt: nowIso(),
-      finishedAt: null,
-      lldp: 0,
-      mac: 0,
-      created: 0,
-      error: null,
-    };
-    JOBS.set(jobId, job);
-    void (async () => {
-      try {
-        const result = await topology.discoverLinks({
-          ...snmp,
-          timeoutMs: cfg.DISCOVERY_PING_TIMEOUT_MS + 2500,
-        });
-        job.status = 'done';
-        job.finishedAt = nowIso();
-        job.lldp = result.candidates.filter((c) => c.kind === 'lldp').length;
-        job.mac = result.candidates.filter((c) => c.kind === 'snmp').length;
-        job.created = result.created;
-        logger.info(result, 'link discovery done');
-      } catch (err) {
-        job.status = 'error';
-        job.finishedAt = nowIso();
-        job.error = err instanceof Error ? err.message : String(err);
-        logger.error(err, 'link discovery failed');
+      pruneJobs();
+      // One discovery at a time: refuse to start a second while one is running.
+      for (const job of JOBS.values()) {
+        if (job.status === 'running') {
+          return reply.code(409).send({
+            error: 'discovery_in_progress',
+            message: 'Обнаружение связей уже выполняется',
+            jobId: job.id,
+          });
+        }
       }
-    })();
-    await auditRequest(app, request, 'topology.discover.links', 'topology', undefined, { jobId });
-    return reply.code(202).send({ status: 'running', jobId, message: 'Обнаружение связей запущено (LLDP + Bridge MIB)' });
-  });
+      const jobId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      const job: DiscoverJob = {
+        id: jobId,
+        status: 'running',
+        startedAt: nowIso(),
+        finishedAt: null,
+        lldp: 0,
+        mac: 0,
+        created: 0,
+        error: null,
+      };
+      JOBS.set(jobId, job);
+      void (async () => {
+        try {
+          const result = await topology.discoverLinks({
+            ...snmp,
+            timeoutMs: cfg.DISCOVERY_PING_TIMEOUT_MS + 2500,
+          });
+          job.status = 'done';
+          job.finishedAt = nowIso();
+          job.lldp = result.candidates.filter((c) => c.kind === 'lldp').length;
+          job.mac = result.candidates.filter((c) => c.kind === 'snmp').length;
+          job.created = result.created;
+          logger.info(result, 'link discovery done');
+        } catch (err) {
+          job.status = 'error';
+          job.finishedAt = nowIso();
+          job.error = err instanceof Error ? err.message : String(err);
+          logger.error(err, 'link discovery failed');
+        }
+      })();
+      await auditRequest(app, request, 'topology.discover.links', 'topology', undefined, { jobId });
+      return reply.code(202).send({ status: 'running', jobId, message: 'Обнаружение связей запущено (LLDP + Bridge MIB)' });
+    },
+  );
 
   app.get(
     '/api/topology/discover-links/:jobId',

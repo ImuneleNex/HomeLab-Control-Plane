@@ -1,4 +1,5 @@
 import { logger } from '../logger.js';
+import { isBlockedTarget } from '../security/ssrf.js';
 
 /**
  * Physical link discovery over SNMP:
@@ -102,6 +103,13 @@ export async function createSnmpSession(
   opts: SnmpOptions,
 ): Promise<{ session: SnmpSessionLike; close(): void } | null> {
   if (!opts.enabled) return null;
+  // SSRF guard (P1.4): never open an SNMP session to loopback / link-local /
+  // metadata endpoints, even though private ranges are a product feature.
+  const guard = isBlockedTarget(ip);
+  if (guard.blocked) {
+    logger.warn({ ip, reason: guard.reason }, 'blocked snmp session target');
+    return null;
+  }
   try {
     const snmp = await import('net-snmp');
     const timeout = opts.timeoutMs ?? 2500;
