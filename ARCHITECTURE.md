@@ -171,6 +171,25 @@ GET /api/monitoring/overview           →  дашборд (CPU/RAM/диски)
 - Аудит: каждый mutating-запрос пишет `audit_logs` (кто, что, ресурс, IP, UA).
 - Rate-limit: логин/регистрация — 5/мин на IP.
 
+## Производительность (пакетная запись, P3.1)
+
+Горячие циклы «по строке» заменены пакетной записью (multi-row INSERT /
+CASE-UPDATE), чтобы не гонять N+1 запросов на каждый элемент:
+
+- `devices.upsertDiscovered` — один `IN (...)`-запрос на весь батч сканирования
+  + один multi-row INSERT на чанк новых устройств (UPDATE существующих
+  остаётся построчным из-за CASE-семантики «не затирать известное»).
+- `metrics.ingest` — один multi-row INSERT на чанк (до 200 строк) внутри той же
+  транзакции; `latestByHost` — один сгруппированный запрос `MAX(id)` вместо
+  запроса на каждый хост.
+- `storage.replace` — multi-row INSERT дисков и файловых систем.
+- `topology.saveLayout` — один `UPDATE ... CASE id` на чанк (до 500 позиций).
+- `topology.upsertDiscoveredEdges` / `upsertDiscoveredInterfaces` — один запрос
+  существующих рёбер + multi-row upsert (SQLite/Postgres `ON CONFLICT`).
+
+Размер чанка выбран так, чтобы каждый statement оставался далеко под лимитом
+параметров драйвера (~32k SQLite, 65k PostgreSQL); хелпер — `utils/arrays.ts`.
+
 ## Масштабируемость и отказоустойчивость
 
 - PostgreSQL — основная БД; SQLite — для разработки и тестов (`DB_DRIVER`).

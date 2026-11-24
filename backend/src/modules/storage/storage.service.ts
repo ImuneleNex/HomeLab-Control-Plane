@@ -1,5 +1,6 @@
 import type { Db } from '../../db/index.js';
 import { nowIso } from '../../db/index.js';
+import { chunkArr } from '../../utils/arrays.js';
 
 export interface DiskRecord {
   id: number;
@@ -57,11 +58,11 @@ export class StorageService {
     await this.db.transaction(async (tx) => {
       await tx.execute('DELETE FROM storage_disks WHERE host_id = ?', [hostId]);
       await tx.execute('DELETE FROM storage_filesystems WHERE host_id = ?', [hostId]);
-      for (const d of snapshot.disks) {
-        await tx.execute(
-          `INSERT INTO storage_disks (host_id, device, model, serial, size_bytes, kind, status, smart_ok, smart_data, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
+      // P3.1: multi-row INSERTs instead of one INSERT per disk / filesystem.
+      for (const chunk of chunkArr(snapshot.disks, 200)) {
+        const params: unknown[] = [];
+        for (const d of chunk) {
+          params.push(
             hostId,
             d.device,
             d.model ?? '',
@@ -72,14 +73,18 @@ export class StorageService {
             d.smartOk === null ? null : d.smartOk ? 1 : 0,
             JSON.stringify(d.smart ?? {}),
             now,
-          ],
+          );
+        }
+        await tx.execute(
+          `INSERT INTO storage_disks (host_id, device, model, serial, size_bytes, kind, status, smart_ok, smart_data, updated_at)
+           VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ')}`,
+          params,
         );
       }
-      for (const f of snapshot.filesystems) {
-        await tx.execute(
-          `INSERT INTO storage_filesystems (host_id, mount_point, device, fs_type, total_bytes, used_bytes, free_bytes, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
+      for (const chunk of chunkArr(snapshot.filesystems, 200)) {
+        const params: unknown[] = [];
+        for (const f of chunk) {
+          params.push(
             hostId,
             f.mountPoint,
             f.device,
@@ -88,7 +93,12 @@ export class StorageService {
             f.usedBytes ?? 0,
             f.freeBytes ?? 0,
             now,
-          ],
+          );
+        }
+        await tx.execute(
+          `INSERT INTO storage_filesystems (host_id, mount_point, device, fs_type, total_bytes, used_bytes, free_bytes, updated_at)
+           VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?, ?, ?)').join(', ')}`,
+          params,
         );
       }
     });

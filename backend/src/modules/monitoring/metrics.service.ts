@@ -1,5 +1,6 @@
 import type { Db } from '../../db/index.js';
 import { nowIso } from '../../db/index.js';
+import { chunkArr } from '../../utils/arrays.js';
 
 export interface MetricSample {
   name: string;
@@ -24,13 +25,20 @@ export class MetricsService {
   /** Batch-insert samples for one host. */
   async ingest(hostId: number, samples: MetricSample[]): Promise<number> {
     if (samples.length === 0) return 0;
+    const valid = samples.filter((s) => Number.isFinite(s.value));
+    if (valid.length === 0) return 0;
     const now = nowIso();
     await this.db.transaction(async (tx) => {
-      for (const s of samples) {
-        if (!Number.isFinite(s.value)) continue;
+      // P3.1: one multi-row INSERT per chunk instead of one INSERT per sample.
+      for (const chunk of chunkArr(valid, 200)) {
+        const params: unknown[] = [];
+        for (const s of chunk) {
+          params.push(hostId, s.name, s.value, s.unit ?? '', JSON.stringify(s.labels ?? {}), now);
+        }
         await tx.execute(
-          'INSERT INTO metrics (host_id, name, value, unit, labels, collected_at) VALUES (?, ?, ?, ?, ?, ?)',
-          [hostId, s.name, s.value, s.unit ?? '', JSON.stringify(s.labels ?? {}), now],
+          `INSERT INTO metrics (host_id, name, value, unit, labels, collected_at)
+           VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?)').join(', ')}`,
+          params,
         );
       }
     });
@@ -76,11 +84,25 @@ export class MetricsService {
 
   /** Latest metrics across all hosts (used by the dashboard overview). */
   async latestByHost(): Promise<Map<number, Map<string, StoredMetric>>> {
-    const hosts = await this.db.query<{ id: number }>('SELECT id FROM managed_hosts');
+    // P3.1: one query for every host (grouped MAX(id) per host+name) instead
+    // of a separate `latest()` round trip per managed host.
+    const rows = await this.db.query<Record<string, unknown>>(
+      `SELECT m.id, m.host_id, m.name, m.value, m.unit, m.labels, m.collected_at
+       FROM metrics m
+       JOIN (SELECT host_id, name, MAX(id) AS maxid FROM metrics GROUP BY host_id, name) latest
+         ON latest.maxid = m.id
+       ORDER BY m.host_id, m.name`,
+    );
     const result = new Map<number, Map<string, StoredMetric>>();
-    for (const h of hosts) {
-      const latest = await this.latest(Number(h.id));
-      result.set(Number(h.id), new Map(latest.map((m) => [m.name, m])));
+    for (const r of rows) {
+      const hostId = Number(r.host_id);
+      let byName = result.get(hostId);
+      if (!byName) {
+        byName = new Map();
+        result.set(hostId, byName);
+      }
+      const m = mapMetric(r);
+      byName.set(m.name, m);
     }
     return result;
   }

@@ -1,5 +1,6 @@
 import type { Db } from '../../db/index.js';
 import { nowIso } from '../../db/index.js';
+import { chunkArr } from '../../utils/arrays.js';
 import type { EventsService } from '../events/events.service.js';
 import { lookupVendor, normalizeMac } from '../../discovery/oui.js';
 import { classifyDevice } from '../../discovery/classify.js';
@@ -75,15 +76,27 @@ export class DevicesService {
 
   /** Merge discovered devices into the inventory (upsert by IP). */
   async upsertDiscovered(devices: DiscoveredDevice[], byUserId?: number): Promise<number> {
-    let created = 0;
-    for (const d of devices) {
-      const existing = await this.db.queryOne<{ id: number }>(
-        'SELECT id FROM devices WHERE ip = ?',
-        [d.ip],
+    if (devices.length === 0) return 0;
+    const now = nowIso();
+    // P3.1: resolve existing rows for the WHOLE batch with one `IN (...)` query
+    // instead of a SELECT per device (the old loop did 2×N round trips).
+    const idByIp = new Map<string, number>();
+    const uniqueIps = [...new Set(devices.map((d) => d.ip))];
+    for (const ips of chunkArr(uniqueIps, 500)) {
+      const rows = await this.db.query<{ id: number; ip: string }>(
+        `SELECT id, ip FROM devices WHERE ip IN (${ips.map(() => '?').join(',')})`,
+        ips,
       );
-      const now = nowIso();
+      for (const r of rows) idByIp.set(String(r.ip), Number(r.id));
+    }
+
+    let created = 0;
+    const toInsert: Array<{ d: DiscoveredDevice; subnet: string }> = [];
+    for (const d of devices) {
       const subnet = deriveSubnet(d.ip);
-      if (existing) {
+      const existingId = idByIp.get(d.ip);
+      if (existingId !== undefined) {
+        const existing = { id: existingId };
         await this.db.execute(
           `UPDATE devices SET
              mac = CASE WHEN ? = '' THEN mac ELSE ? END,
@@ -117,13 +130,21 @@ export class DevicesService {
         );
       } else {
         created++;
-        await this.db.execute(
-          `INSERT INTO devices
-             (name, ip, mac, hostname, vendor, device_type, os, status, source,
+        toInsert.push({ d, subnet });
+      }
+    }
+
+    // P3.1: one multi-row INSERT per chunk for every new device, then a single
+    // event per device (events stay ordered by insertion, same as before).
+    if (toInsert.length > 0) {
+      const tuple = `(?, ?, ?, ?, ?, ?, ?, ?, 'discovered', 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+      const cols = `(name, ip, mac, hostname, vendor, device_type, os, status, source,
               is_managed, is_monitored, model, type_source, type_confidence,
-              subnet, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'discovered', 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
+              subnet, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)`;
+      for (const chunk of chunkArr(toInsert, 100)) {
+        const params: unknown[] = [];
+        for (const { d, subnet } of chunk) {
+          params.push(
             d.hostname || d.ip,
             d.ip,
             d.mac,
@@ -142,8 +163,14 @@ export class DevicesService {
             now,
             now,
             byUserId ?? null,
-          ],
+          );
+        }
+        await this.db.execute(
+          `INSERT INTO devices ${cols} VALUES ${chunk.map(() => tuple).join(', ')}`,
+          params,
         );
+      }
+      for (const { d } of toInsert) {
         await this.events.emit({
           type: 'device.discovered',
           severity: 'info',

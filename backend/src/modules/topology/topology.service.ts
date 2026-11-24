@@ -1,5 +1,6 @@
 import type { Db } from '../../db/index.js';
 import { nowIso } from '../../db/index.js';
+import { chunkArr } from '../../utils/arrays.js';
 import type { EventsService } from '../events/events.service.js';
 import type { DeviceType, DeviceStatus } from '../../discovery/types.js';
 import {
@@ -530,14 +531,28 @@ export class TopologyService {
 
   /** Replace node positions in bulk (drag-and-drop layout save). */
   async saveLayout(positions: Array<{ id: number; x: number; y: number }>): Promise<void> {
+    if (positions.length === 0) return;
     const now = nowIso();
-    for (const p of positions) {
-      await this.db.execute('UPDATE topology_nodes SET x = ?, y = ?, updated_at = ? WHERE id = ?', [
-        p.x,
-        p.y,
+    // P3.1: one batched UPDATE per chunk (CASE per id) instead of one UPDATE
+    // per node. The route caps positions at 500, so a single statement stays
+    // far below the driver parameter limits.
+    for (const chunk of chunkArr(positions, 500)) {
+      const when = chunk.map(() => 'WHEN ? THEN ?').join(' ');
+      const ids = chunk.map((p) => p.id);
+      const params: unknown[] = [
+        ...chunk.flatMap((p) => [p.id, p.x]),
+        ...chunk.flatMap((p) => [p.id, p.y]),
         now,
-        p.id,
-      ]);
+        ...ids,
+      ];
+      await this.db.execute(
+        `UPDATE topology_nodes SET
+           x = CASE id ${when} ELSE x END,
+           y = CASE id ${when} ELSE y END,
+           updated_at = ?
+         WHERE id IN (${ids.map(() => '?').join(',')})`,
+        params,
+      );
     }
     await this.events.emit({
       type: 'topology.layout.saved',
@@ -1017,36 +1032,65 @@ export class TopologyService {
     );
     const byIp = new Map<string, number>();
     for (const r of rows) if (r.ip) byIp.set(r.ip, Number(r.node_id));
-    let created = 0;
     const now = nowIso();
+
+    // Resolve candidates to concrete node pairs, dropping unknown/self links.
+    // Duplicate pairs keep the LAST candidate's data (the old sequential loop
+    // inserted once and then updated — net effect: last writer wins).
+    const pairs = new Map<string, { src: number; tgt: number; c: LinkCandidate }>();
     for (const c of candidates) {
       const srcId = c.sourceIp ? byIp.get(c.sourceIp) : undefined;
       const tgtId = c.targetIp ? byIp.get(c.targetIp) : undefined;
       if (!srcId || !tgtId || srcId === tgtId) continue;
-      const src = { id: srcId, label: '' };
-      const tgt = { id: tgtId, label: '' };
-      const existing = await this.db.queryOne<{ id: number }>(
-        `SELECT id FROM topology_edges
-         WHERE (source_node_id = ? AND target_node_id = ?) OR (source_node_id = ? AND target_node_id = ?)`,
-        [src.id, tgt.id, tgt.id, src.id],
+      pairs.set(edgeKey(srcId, tgtId), { src: srcId, tgt: tgtId, c });
+    }
+    if (pairs.size === 0) return 0;
+
+    // P3.1: load every existing edge among the involved nodes with ONE query
+    // (previously a SELECT per candidate).
+    const involved = [...new Set([...pairs.values()].flatMap((p) => [p.src, p.tgt]))];
+    const edgeIdByKey = new Map<string, number>();
+    for (const ids of chunkArr(involved, 500)) {
+      const edgeRows = await this.db.query<{ id: number; source_node_id: number; target_node_id: number }>(
+        `SELECT id, source_node_id, target_node_id FROM topology_edges
+         WHERE source_node_id IN (${ids.map(() => '?').join(',')}) OR target_node_id IN (${ids.map(() => '?').join(',')})`,
+        [...ids, ...ids],
       );
-      if (existing) {
+      for (const r of edgeRows) {
+        const k = edgeKey(Number(r.source_node_id), Number(r.target_node_id));
+        if (!edgeIdByKey.has(k)) edgeIdByKey.set(k, Number(r.id));
+      }
+    }
+
+    let created = 0;
+    const toInsert: Array<{ src: number; tgt: number; c: LinkCandidate }> = [];
+    for (const { src, tgt, c } of pairs.values()) {
+      const edgeId = edgeIdByKey.get(edgeKey(src, tgt));
+      if (edgeId !== undefined) {
         await this.db.execute(
           `UPDATE topology_edges SET
              kind = ?, source_interface = ?, target_interface = ?,
              speed_mbps = ?, confidence = ?, updated_at = ? WHERE id = ?`,
-          [c.kind, c.sourceInterface, c.targetInterface, c.speedMbps ?? null, c.confidence, now, existing.id],
+          [c.kind, c.sourceInterface, c.targetInterface, c.speedMbps ?? null, c.confidence, now, edgeId],
         );
         continue;
+      }
+      toInsert.push({ src, tgt, c });
+    }
+    // P3.1: one multi-row INSERT per chunk for the new edges.
+    for (const chunk of chunkArr(toInsert, 200)) {
+      const params: unknown[] = [];
+      for (const p of chunk) {
+        params.push(p.src, p.tgt, '', p.c.kind, p.c.sourceInterface, p.c.targetInterface, p.c.speedMbps ?? null, p.c.confidence, now, now);
       }
       await this.db.execute(
         `INSERT INTO topology_edges
            (source_node_id, target_node_id, label, kind, source_interface, target_interface,
             speed_mbps, link_type, confidence, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'physical', ?, ?, ?)`,
-        [src.id, tgt.id, '', c.kind, c.sourceInterface, c.targetInterface, c.speedMbps ?? null, c.confidence, now, now],
+         VALUES ${chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, 'physical', ?, ?, ?)").join(', ')}`,
+        params,
       );
-      created++;
+      created += chunk.length;
     }
     return created;
   }
@@ -1075,35 +1119,32 @@ export class TopologyService {
     if (nodeByIp.size === 0) return;
 
     const now = nowIso();
-    const conflictSql =
+    // P3.1: one multi-row upsert per chunk instead of one statement per
+    // interface. The ON CONFLICT clause is dialect-specific (EXCLUDED vs
+    // excluded); only the VALUES tuples change between statements.
+    const cols = `(node_id, name, mac, ip, speed_mbps, status, vlan_id, if_type, created_at, updated_at)`;
+    const tuple = `(?, ?, ?, '', ?, ?, NULL, ?, ?, ?)`;
+    const onConflict =
       this.db.dialect === 'postgres'
-        ? `INSERT INTO topology_interfaces
-             (node_id, name, mac, ip, speed_mbps, status, vlan_id, if_type, created_at, updated_at)
-           VALUES (?, ?, ?, '', ?, ?, NULL, ?, ?, ?)
-           ON CONFLICT (node_id, name) DO UPDATE SET
+        ? `ON CONFLICT (node_id, name) DO UPDATE SET
              mac = EXCLUDED.mac, speed_mbps = EXCLUDED.speed_mbps, status = EXCLUDED.status,
              if_type = EXCLUDED.if_type, updated_at = EXCLUDED.updated_at`
-        : `INSERT INTO topology_interfaces
-             (node_id, name, mac, ip, speed_mbps, status, vlan_id, if_type, created_at, updated_at)
-           VALUES (?, ?, ?, '', ?, ?, NULL, ?, ?, ?)
-           ON CONFLICT (node_id, name) DO UPDATE SET
+        : `ON CONFLICT (node_id, name) DO UPDATE SET
              mac = excluded.mac, speed_mbps = excluded.speed_mbps, status = excluded.status,
              if_type = excluded.if_type, updated_at = excluded.updated_at`;
     for (const [ip, ifaces] of interfacesByIp) {
       const nodeId = nodeByIp.get(ip);
       if (!nodeId) continue;
-      for (const i of ifaces) {
-        if (!i.name) continue;
-        await this.db.execute(conflictSql, [
-          nodeId,
-          i.name,
-          i.mac ?? '',
-          i.speedMbps ?? null,
-          i.status,
-          i.ifType ?? 'ethernet',
-          now,
-          now,
-        ]);
+      const named = ifaces.filter((i) => i.name);
+      for (const chunk of chunkArr(named, 200)) {
+        const params: unknown[] = [];
+        for (const i of chunk) {
+          params.push(nodeId, i.name, i.mac ?? '', i.speedMbps ?? null, i.status, i.ifType ?? 'ethernet', now, now);
+        }
+        await this.db.execute(
+          `INSERT INTO topology_interfaces ${cols} VALUES ${chunk.map(() => tuple).join(', ')} ${onConflict}`,
+          params,
+        );
       }
     }
   }
@@ -1235,6 +1276,11 @@ function enrichCandidatesWithSpeeds(
       c.speedMbps = speedByIface(c.sourceIp, c.sourceInterface);
     }
   }
+}
+
+/** Order-independent key for an undirected edge pair (P3.1 edge batching). */
+function edgeKey(a: number, b: number): string {
+  return a < b ? `${a}:${b}` : `${b}:${a}`;
 }
 
 /** Derive a /24 subnet label from an IPv4 address (or '' if not parseable). */
