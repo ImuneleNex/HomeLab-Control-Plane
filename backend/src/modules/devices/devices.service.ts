@@ -279,6 +279,34 @@ export class DevicesService {
     return Number(row?.total ?? 0);
   }
 
+  /**
+   * Every device in the inventory, paged by immutable `id`.
+   *
+   * P3.10: the alert/automation evaluators previously used `list({limit:500})`
+   * and silently ignored devices beyond the first 500 (ORDER BY status DESC,
+   * ip ASC pushes 'unknown' devices to the tail, so whole groups were never
+   * evaluated). Keyset pagination avoids OFFSET re-scans and is immune to the
+   * status ordering of `list()`.
+   */
+  async listAll(): Promise<DeviceRecord[]> {
+    const all: DeviceRecord[] = [];
+    let afterId = 0;
+    for (;;) {
+      const rows = await this.db.query<Record<string, unknown>>(
+        `SELECT id, name, ip, mac, hostname, vendor, device_type, os, status, source,
+                is_managed, is_monitored, model, type_source, type_confidence, subnet,
+                notes, metadata, first_seen_at, last_seen_at, created_at, updated_at
+         FROM devices WHERE id > ? ORDER BY id ASC LIMIT 500`,
+        [afterId],
+      );
+      const page = rows.map(mapDevice);
+      if (page.length === 0) break;
+      all.push(...page);
+      afterId = page[page.length - 1]!.id;
+    }
+    return all;
+  }
+
   async get(id: number): Promise<DeviceRecord | undefined> {
     const row = await this.db.queryOne<Record<string, unknown>>(
       `SELECT id, name, ip, mac, hostname, vendor, device_type, os, status, source,

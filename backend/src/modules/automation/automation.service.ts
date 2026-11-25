@@ -344,7 +344,10 @@ export class AutomationService {
         const deviceId = Number(cond.deviceId);
         const device = deviceId ? await this.devices.get(deviceId) : undefined;
         if (deviceId && !device) return false;
-        const devices = device ? [device] : await this.devices.list({ limit: 500 });
+        // P3.10: evaluate ALL devices — `list({limit:500})` skipped devices
+        // beyond the first 500, so a "any device offline" automation silently
+        // missed part of the inventory.
+        const devices = device ? [device] : await this.devices.listAll();
         const want = String(cond.state ?? 'offline');
         const forSeconds = Number(cond.forSeconds ?? 0);
         for (const d of devices) {

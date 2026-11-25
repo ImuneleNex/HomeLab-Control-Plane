@@ -401,7 +401,10 @@ export class AlertsService {
 
   private async evalDeviceRule(rule: AlertRule, cond: Record<string, any>): Promise<ConditionResult> {
     const results: ConditionResult = [];
-    const devices = await this.devices.list({ limit: 500 });
+    // P3.10: page through ALL devices — the old `list({limit:500})` silently
+    // skipped devices beyond the first 500 (status-ordered), so device rules
+    // never saw part of the inventory.
+    const devices = await this.devices.listAll();
     const target = cond.deviceId ? devices.filter((d) => d.id === Number(cond.deviceId)) : devices;
     const want = String(cond.state ?? 'offline'); // 'online' | 'offline'
     for (const device of target) {

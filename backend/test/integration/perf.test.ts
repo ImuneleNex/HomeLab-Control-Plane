@@ -483,4 +483,58 @@ describe('batched writes instead of N+1 (P3.1)', () => {
     // existence SELECT = 1+N. After: listRules(1) + two bulk SELECTs = 3.
     expect(count() - before).toBeLessThan(5);
   });
+
+  it('device rules evaluate ALL devices, not just the first 500 (P3.10)', async () => {
+    const { AlertsService } = await import('../../src/modules/alerts/alerts.service.js');
+    const { MetricsService } = await import('../../src/modules/monitoring/metrics.service.js');
+    const { StorageService } = await import('../../src/modules/storage/storage.service.js');
+    const { DevicesService } = await import('../../src/modules/devices/devices.service.js');
+    const { EventsService } = await import('../../src/modules/events/events.service.js');
+
+    // 510 devices with status 'unknown', inserted via chunked multi-row
+    // INSERTs (no per-device events — this is inventory seeding, not a scan).
+    const now = new Date().toISOString();
+    for (let i = 0; i < 510; i += 100) {
+      const chunk = Array.from({ length: Math.min(100, 510 - i) }, (_, j) => i + j);
+      const params: unknown[] = [];
+      for (const n of chunk) {
+        params.push(`d-${n}`, `10.92.0.${n}`, now, now, now, now);
+      }
+      await t.db.execute(
+        `INSERT INTO devices
+           (name, ip, mac, hostname, vendor, device_type, os, status, source,
+            is_managed, is_monitored, model, type_source, type_confidence,
+            subnet, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
+         VALUES ${chunk.map(() => "(?, ?, '', '', '', 'server', '', 'unknown', 'manual', 0, 0, '', 'manual', 1, '', '{}', ?, ?, ?, ?, NULL)").join(', ')}`,
+        params,
+      );
+    }
+    // `list({limit:500})` orders by status DESC, ip ASC — '10.92.0.99' is the
+    // lexicographically last ip, so it sat beyond the old 500-row window.
+    const tail = await t.db.queryOne<{ id: number }>("SELECT id FROM devices WHERE ip = '10.92.0.99'");
+    expect(tail).toBeDefined();
+
+    const events = new EventsService(t.db, t.bus);
+    const alerts = new AlertsService(
+      t.db,
+      events,
+      new MetricsService(t.db),
+      new DevicesService(t.db, events),
+      new StorageService(t.db),
+    );
+    const rule = await alerts.createRule({
+      name: 'All unknown',
+      severity: 'warning',
+      condition: { type: 'device', state: 'unknown' },
+      enabled: true,
+      cooldownSeconds: 0,
+    });
+
+    // Pass 1 records sustained starts; pass 2 produces one result per device.
+    const first = await alerts.evaluateRule(rule);
+    expect(first).toHaveLength(0);
+    const results = await alerts.evaluateRule(rule);
+    expect(results.length).toBeGreaterThan(500);
+    expect(results.some((r) => r.sourceId === Number(tail!.id))).toBe(true);
+  });
 });
