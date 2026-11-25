@@ -4,6 +4,7 @@ import { DevicesService } from './devices.service.js';
 import { auditRequest, authUser } from '../../plugins/auth.js';
 import { DEVICE_TYPES } from '../../discovery/classify.js';
 import type { DeviceType } from '../../discovery/types.js';
+import { CACHE_KEYS } from '../../cache/responseCache.js';
 
 const deviceTypes: DeviceType[] = DEVICE_TYPES;
 
@@ -60,6 +61,11 @@ function isUniqueIpViolation(err: unknown): boolean {
 export async function deviceRoutes(app: FastifyInstance): Promise<void> {
   const devices = new DevicesService(app.db, app.ctx.events);
 
+  // P3.4: every device mutation changes what /api/topology shows (the snapshot
+  // embeds device info and the next GET re-runs syncFromDevices), so each
+  // mutating handler drops the cached topology snapshot after the write.
+  const invalidateTopology = () => app.ctx.cache.invalidate(CACHE_KEYS.topology);
+
   app.get('/api/devices', { preHandler: app.requirePerm('devices:read') }, async (request, reply) => {
     const q = listQuery.parse(request.query);
     const list = await devices.list(q);
@@ -87,6 +93,7 @@ export async function deviceRoutes(app: FastifyInstance): Promise<void> {
       }
       throw err;
     }
+    invalidateTopology();
     await auditRequest(app, request, 'devices.create', 'device', device.id, { ip: device.ip });
     return reply.code(201).send({ device });
   });
@@ -104,6 +111,7 @@ export async function deviceRoutes(app: FastifyInstance): Promise<void> {
       throw err;
     }
     if (!device) return reply.code(404).send({ error: 'device not found' });
+    invalidateTopology();
     await auditRequest(app, request, 'devices.update', 'device', device.id, body);
     return reply.send({ device });
   });
@@ -112,6 +120,7 @@ export async function deviceRoutes(app: FastifyInstance): Promise<void> {
     const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
     const ok = await devices.remove(params.id);
     if (!ok) return reply.code(404).send({ error: 'device not found' });
+    invalidateTopology();
     await auditRequest(app, request, 'devices.delete', 'device', params.id);
     return reply.send({ ok: true });
   });
@@ -120,6 +129,7 @@ export async function deviceRoutes(app: FastifyInstance): Promise<void> {
     const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
     const device = await devices.refreshDevice(params.id);
     if (!device) return reply.code(404).send({ error: 'device not found' });
+    invalidateTopology();
     return reply.send({ device });
   });
 

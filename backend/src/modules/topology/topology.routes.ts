@@ -1,10 +1,11 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { EdgeConflictError, TopologyService } from './topology.service.js';
+import { EdgeConflictError, TopologyService, type TopologySnapshot } from './topology.service.js';
 import { auditRequest } from '../../plugins/auth.js';
 import { getConfig } from '../../config.js';
 import { logger } from '../../logger.js';
 import { nowIso } from '../../db/index.js';
+import { CACHE_KEYS, CACHE_TTL } from '../../cache/responseCache.js';
 
 interface DiscoverJob {
   id: string;
@@ -185,9 +186,19 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     };
   };
 
+  // P3.4: every handler below that changes the snapshot invalidates the cache
+  // AFTER the DB write has committed, so the next GET rebuilds from fresh data.
+  const invalidateTopology = () => app.ctx.cache.invalidate(CACHE_KEYS.topology);
+
   app.get('/api/topology', { preHandler: app.requirePerm('topology:read') }, async (request, reply) => {
+    const cached = app.ctx.cache.get<TopologySnapshot>(CACHE_KEYS.topology);
+    if (cached) return reply.send(cached);
     await topology.syncFromDevices();
-    return reply.send(await topology.getSnapshot());
+    const snapshot = await topology.getSnapshot();
+    // TTL bounds staleness for changes arriving outside these routes (device
+    // discovery, agent ingest) — the dashboard polls more often than the TTL.
+    app.ctx.cache.set(CACHE_KEYS.topology, snapshot, CACHE_TTL.topologyMs);
+    return reply.send(snapshot);
   });
 
   // ---------- nodes ----------
@@ -201,6 +212,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
       if (!device) return reply.code(404).send({ error: 'device not found' });
     }
     const node = await topology.createNode(body);
+    invalidateTopology();
     await auditRequest(app, request, 'topology.node.create', 'topology', node.id);
     return reply.code(201).send({ node });
   });
@@ -217,6 +229,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     const body = updateNodeSchema.parse(request.body);
     const node = await topology.updateNode(params.id, body);
     if (!node) return reply.code(404).send({ error: 'node not found' });
+    invalidateTopology();
     await auditRequest(app, request, 'topology.node.update', 'topology', node.id, body);
     return reply.send({ node });
   });
@@ -224,6 +237,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/api/topology/nodes/:id', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
     const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
     const result = await topology.deleteNode(params.id);
+    invalidateTopology();
     await auditRequest(app, request, 'topology.node.delete', 'topology', params.id);
     return reply.send({ ok: true, deleted: result.deleted, hidden: result.hidden });
   });
@@ -237,6 +251,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
     const ok = await topology.unhideNode(params.id);
     if (!ok) return reply.code(404).send({ error: 'node not found' });
+    invalidateTopology();
     await auditRequest(app, request, 'topology.node.unhide', 'topology', params.id);
     return reply.send({ ok: true });
   });
@@ -250,6 +265,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     }
     try {
       const edge = await topology.createEdge(body);
+      invalidateTopology();
       await auditRequest(app, request, 'topology.edge.create', 'topology', edge.id);
       return reply.code(201).send({ edge });
     } catch (err) {
@@ -269,6 +285,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     const body = updateEdgeSchema.parse(request.body);
     const edge = await topology.updateEdge(params.id, body);
     if (!edge) return reply.code(404).send({ error: 'edge not found' });
+    invalidateTopology();
     await auditRequest(app, request, 'topology.edge.update', 'topology', edge.id, body);
     return reply.send({ edge });
   });
@@ -277,6 +294,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
     const ok = await topology.deleteEdge(params.id);
     if (!ok) return reply.code(404).send({ error: 'edge not found' });
+    invalidateTopology();
     await auditRequest(app, request, 'topology.edge.delete', 'topology', params.id);
     return reply.send({ ok: true });
   });
@@ -284,11 +302,14 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
   app.put('/api/topology/layout', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
     const body = layoutSchema.parse(request.body);
     await topology.saveLayout(body.positions);
+    invalidateTopology();
     await auditRequest(app, request, 'topology.layout.save', 'topology');
     return reply.send({ ok: true, saved: body.positions.length });
   });
 
   // ---------- interfaces ----------
+  // Interfaces are NOT part of /api/topology (they live on the node detail
+  // endpoint), so interface CRUD intentionally does not invalidate the cache.
 
   app.get('/api/topology/interfaces', { preHandler: app.requirePerm('topology:read') }, async (request, reply) => {
     const q = z.object({ nodeId: z.coerce.number().int().optional() }).parse(request.query);
@@ -328,6 +349,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/topology/groups', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
     const body = groupSchema.parse(request.body);
     const group = await topology.createGroup(body);
+    invalidateTopology();
     await auditRequest(app, request, 'topology.group.create', 'topology', group.id);
     return reply.code(201).send({ group });
   });
@@ -337,6 +359,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     const body = updateGroupSchema.parse(request.body);
     const group = await topology.updateGroup(params.id, body);
     if (!group) return reply.code(404).send({ error: 'group not found' });
+    invalidateTopology();
     await auditRequest(app, request, 'topology.group.update', 'topology', group.id, body);
     return reply.send({ group });
   });
@@ -345,6 +368,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
     const params = z.object({ id: z.coerce.number().int() }).parse(request.params);
     const ok = await topology.deleteGroup(params.id);
     if (!ok) return reply.code(404).send({ error: 'group not found' });
+    invalidateTopology();
     await auditRequest(app, request, 'topology.group.delete', 'topology', params.id);
     return reply.send({ ok: true });
   });
@@ -357,6 +381,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
         .object({ nodeId: z.coerce.number().int(), groupId: z.coerce.number().int() })
         .parse(request.params);
       await topology.assignNodeToGroup(params.nodeId, params.groupId);
+      invalidateTopology();
       await auditRequest(app, request, 'topology.group.assign', 'topology', params.groupId, {
         nodeId: params.nodeId,
       });
@@ -372,6 +397,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
         .object({ nodeId: z.coerce.number().int(), groupId: z.coerce.number().int() })
         .parse(request.params);
       await topology.unassignNodeFromGroup(params.nodeId, params.groupId);
+      invalidateTopology();
       await auditRequest(app, request, 'topology.group.unassign', 'topology', params.groupId, {
         nodeId: params.nodeId,
       });
@@ -398,6 +424,7 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
       groups: result.groups,
     });
     await topology.syncFromDevices();
+    invalidateTopology();
     return reply.code(201).send({ ok: true, ...result });
   });
 
@@ -464,6 +491,10 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
           logger.error(err, 'link discovery failed');
         } finally {
           clearInterval(heartbeat);
+          // Links may have been created while the job ran — always drop the
+          // cached snapshot when the background job finishes (a failed run
+          // changes nothing, a missed cache is harmless).
+          invalidateTopology();
         }
       })();
       await auditRequest(app, request, 'topology.discover.links', 'topology', undefined, { jobId });

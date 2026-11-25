@@ -10,6 +10,7 @@ import { StorageService } from './modules/storage/storage.service.js';
 import { AlertsService } from './modules/alerts/alerts.service.js';
 import { AutomationService } from './modules/automation/automation.service.js';
 import type { Container } from './types.js';
+import { ResponseCache } from './cache/responseCache.js';
 import { getConfig } from './config.js';
 import { logger } from './logger.js';
 
@@ -29,10 +30,16 @@ export async function buildContainer(db: Db, bus: EventBus): Promise<Container> 
   const watchdog = new DeviceWatchdog(db, events);
   const scheduler = new MonitoringScheduler(db, events, managedHosts, metrics);
 
+  // P3.4: per-instance response cache shared by the route plugins. Invalidated
+  // explicitly by mutating handlers; the TTL bounds staleness for everything
+  // else (background scrapes, agent ingest, other instances).
+  const cache = new ResponseCache();
+
   const timers: NodeJS.Timeout[] = [];
 
   const container: Container = {
     events,
+    cache,
     devices,
     metrics,
     managedHosts,

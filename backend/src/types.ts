@@ -9,10 +9,12 @@ import type { MonitoringScheduler } from './modules/monitoring/scheduler.js';
 import type { StorageService } from './modules/storage/storage.service.js';
 import type { AlertsService } from './modules/alerts/alerts.service.js';
 import type { AutomationService } from './modules/automation/automation.service.js';
+import type { ResponseCache } from './cache/responseCache.js';
 
 /** Central service container attached to every Fastify instance. */
 export interface Container {
   events: EventsService;
+  cache: ResponseCache;
   devices: DevicesService;
   metrics: MetricsService;
   managedHosts: ManagedHostService;

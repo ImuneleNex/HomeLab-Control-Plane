@@ -6,6 +6,7 @@ import { auditRequest, authUser } from '../../plugins/auth.js';
 import { getConfig, subnets } from '../../config.js';
 import { nowIso } from '../../db/index.js';
 import { logger } from '../../logger.js';
+import { CACHE_KEYS } from '../../cache/responseCache.js';
 
 const scanSchema = z.object({
   // ping-based scanning supports /16–/30 (see discovery/ping.ts); reject /31,
@@ -95,6 +96,9 @@ async function startScan(app: FastifyInstance, subnets: string[], withSnmp: bool
         snmpConcurrency: cfg.DISCOVERY_SNMP_CONCURRENCY,
       });
       const created = await new DevicesService(app.db, app.ctx.events).upsertDiscovered(found, byUserId);
+      // P3.4: the scan changed the device set the topology snapshot embeds —
+      // drop the cached snapshot so the next GET re-syncs the new devices.
+      app.ctx.cache.invalidate(CACHE_KEYS.topology);
       await app.db.execute(
         'UPDATE discovery_runs SET finished_at = ?, status = ?, found_count = ? WHERE id = ?',
         [nowIso(), 'completed', found.length, runId],
