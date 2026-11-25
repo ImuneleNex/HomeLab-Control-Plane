@@ -1,6 +1,37 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { createTestApp, ensureManagedHost, type TestApp } from '../helpers/testApp.js';
 import type { DiscoveredDevice } from '../../src/discovery/types.js';
+import type { Db } from '../../src/db/index.js';
+
+/** Wrap a Db and count query/execute statements (used by the P3.5 sync tests). */
+function countStatements(base: Db): { db: Db; count(): number } {
+  let statements = 0;
+  const wrap = (d: Db): Db => ({
+    dialect: d.dialect,
+    async query<T>(sql: string, params?: unknown[]): Promise<T[]> {
+      statements++;
+      return d.query<T>(sql, params);
+    },
+    async queryOne<T>(sql: string, params?: unknown[]): Promise<T | undefined> {
+      statements++;
+      return d.queryOne<T>(sql, params);
+    },
+    async execute(sql: string, params?: unknown[]): Promise<{ changes: number }> {
+      statements++;
+      return d.execute(sql, params);
+    },
+    transaction<T>(fn: (db: Db) => Promise<T>): Promise<T> {
+      return d.transaction((tx) => fn(wrap(tx)));
+    },
+    ping(): Promise<void> {
+      return d.ping();
+    },
+    close(): Promise<void> {
+      return d.close();
+    },
+  });
+  return { db: wrap(base), count: () => statements };
+}
 
 /**
  * P3.1: the write/read hot paths must batch instead of running N+1 queries.
@@ -147,5 +178,84 @@ describe('batched writes instead of N+1 (P3.1)', () => {
       [44],
     );
     expect(fss.map((f) => f.mount_point)).toEqual(['/', '/data']);
+  });
+
+  it('syncFromDevices creates nodes for new devices with one batched INSERT (P3.5)', async () => {
+    const { TopologyService } = await import('../../src/modules/topology/topology.service.js');
+    const { EventsService } = await import('../../src/modules/events/events.service.js');
+    const now = new Date().toISOString();
+    const ips = ['10.80.0.1', '10.80.0.2', '10.80.0.3', '10.80.0.4'];
+    for (const ip of ips) {
+      await t.db.execute(
+        `INSERT INTO devices
+           (name, ip, mac, hostname, vendor, device_type, os, status, source,
+            is_managed, is_monitored, model, type_source, type_confidence,
+            subnet, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
+         VALUES (?, ?, '', '', '', 'server', '', 'unknown', 'manual', 0, 0, '', 'manual', 1, '', '{}', ?, ?, ?, ?, NULL)`,
+        [ip, ip, now, now, now, now],
+      );
+    }
+    const devices = await t.db.query<{ id: number; ip: string }>(
+      "SELECT id, ip FROM devices WHERE ip LIKE '10.80.0.%'",
+    );
+    expect(devices).toHaveLength(4);
+    // Postgres returns integer ids as strings — normalize before comparing.
+    const deviceIds = new Set(devices.map((d) => Number(d.id)));
+
+    const { db, count } = countStatements(t.db);
+    const svc = new TopologyService(db, new EventsService(t.db, t.bus));
+    const created = await svc.syncFromDevices();
+    expect(created.length).toBeGreaterThanOrEqual(4);
+
+    const nodes = await t.db.query<{ device_id: number }>(
+      'SELECT device_id FROM topology_nodes WHERE device_id IS NOT NULL',
+    );
+    expect(nodes.filter((n) => deviceIds.has(Number(n.device_id)))).toHaveLength(4);
+
+    // One INSERT per device would be 2 SELECTs + 4 INSERTs = 6 statements; the
+    // multi-row INSERT keeps the whole sync at 3 statements.
+    expect(count()).toBeLessThan(6);
+  });
+
+  it('syncFromDevices refreshes changed labels with one batched CASE-UPDATE (P3.5)', async () => {
+    const { TopologyService } = await import('../../src/modules/topology/topology.service.js');
+    const { EventsService } = await import('../../src/modules/events/events.service.js');
+    const now = new Date().toISOString();
+    const ips = ['10.81.0.1', '10.81.0.2', '10.81.0.3', '10.81.0.4'];
+    for (const ip of ips) {
+      await t.db.execute(
+        `INSERT INTO devices
+           (name, ip, mac, hostname, vendor, device_type, os, status, source,
+            is_managed, is_monitored, model, type_source, type_confidence,
+            subnet, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
+         VALUES (?, ?, '', '', '', 'server', '', 'unknown', 'manual', 0, 0, '', 'manual', 1, '', '{}', ?, ?, ?, ?, NULL)`,
+        [ip, ip, now, now, now, now],
+      );
+    }
+    // First sync creates the nodes (label = device name, label_source = 'auto').
+    await new TopologyService(t.db, new EventsService(t.db, t.bus)).syncFromDevices();
+
+    // Rename every device (Devices tab) — the nodes must follow on the next sync.
+    for (const ip of ips) {
+      await t.db.execute('UPDATE devices SET name = ?, updated_at = ? WHERE ip = ?', [
+        `renamed-${ip}`,
+        new Date().toISOString(),
+        ip,
+      ]);
+    }
+
+    const { db, count } = countStatements(t.db);
+    const created = await new TopologyService(db, new EventsService(t.db, t.bus)).syncFromDevices();
+    expect(created).toHaveLength(0);
+
+    const labels = await t.db.query<{ label: string }>(
+      `SELECT n.label FROM topology_nodes n JOIN devices d ON d.id = n.device_id WHERE d.ip LIKE '10.81.0.%'`,
+    );
+    expect(labels).toHaveLength(4);
+    expect(labels.every((n) => n.label.startsWith('renamed-'))).toBe(true);
+
+    // One UPDATE per device would be 2 SELECTs + 4 UPDATEs = 6 statements; the
+    // CASE-UPDATE keeps the whole sync at 3 statements.
+    expect(count()).toBeLessThan(6);
   });
 });
