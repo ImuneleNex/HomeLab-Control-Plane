@@ -215,6 +215,16 @@ N+1: один `INSERT` на новое устройство и один `UPDATE`
 группирует их по хосту; `evalStorageRule` проходит по группам в памяти.
 Семантика сохранена 1:1: фильтр по `mount`, метрика и порог не менялись.
 
+### История топологии батчем (P3.7)
+
+`updateNode`/`updateEdge`/`updateInterface` писали историю изменений одним
+`INSERT` на поле: drag-сохранение узла трогает x+y (2 INSERT), а правка ребра —
+до 6 полей. Теперь `recordHistoryBatch` вставляет все записи одного узла одним
+multi-row `INSERT` (чанк до 200); одиночные записи (`interface.added`,
+`interface.removed`, `group.assigned`, `group.unassigned`) остались как есть.
+Контракт истории не менялся: те же строки `(node_id, field, old_value,
+new_value, changed_at)` с одним `changed_at` на весь батч.
+
 ### Компрессия ответов (P3.3)
 
 Прозрачный `onSend`-хук (`plugins/compress.ts`, без новых зависимостей,

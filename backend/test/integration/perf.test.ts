@@ -330,4 +330,33 @@ describe('batched writes instead of N+1 (P3.1)', () => {
     expect(byHost.get(63)?.[0]?.mountPoint).toBe('/');
     expect(count()).toBe(1); // one chunked IN (...) SELECT for all four hosts
   });
+
+  it('updateNode records multi-field history in one batched INSERT (P3.7)', async () => {
+    const { TopologyService } = await import('../../src/modules/topology/topology.service.js');
+    const { EventsService } = await import('../../src/modules/events/events.service.js');
+
+    // A manual node (deviceId = null) so the nodeType change skips the
+    // device-propagation UPDATE — the count stays purely node + history writes.
+    const base = new TopologyService(t.db, new EventsService(t.db, t.bus));
+    const node = await base.createNode({ label: 'p37', nodeType: 'device', x: 0, y: 0 });
+
+    const { db, count } = countStatements(t.db);
+    const svc = new TopologyService(db, new EventsService(t.db, t.bus));
+    await svc.updateNode(node.id, { label: 'p37-renamed', nodeType: 'server', x: 42, y: 43 });
+
+    // Every changed field must be recorded (same contract as before P3.7).
+    const history = await t.db.query<{ field: string; new_value: string }>(
+      'SELECT field, new_value FROM topology_history WHERE node_id = ? ORDER BY field',
+      [node.id],
+    );
+    const byField = new Map(history.map((h) => [h.field, h.new_value]));
+    expect(byField.get('label')).toBe('p37-renamed');
+    expect(byField.get('node_type')).toBe('server');
+    expect(byField.get('x')).toBe('42');
+    expect(byField.get('y')).toBe('43');
+
+    // Before P3.7: getNode(1) + UPDATE(1) + 4 history INSERTs + getNode(1) = 7
+    // statements. After: the 4 history rows arrive in one multi-row INSERT = 4.
+    expect(count()).toBeLessThan(6);
+  });
 });
