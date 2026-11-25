@@ -24,6 +24,7 @@ import type { Db } from './db/index.js';
 import type { EventBus } from './bus/eventBus.js';
 import type { Container } from './types.js';
 import authPlugin from './plugins/auth.js';
+import { compressResponses } from './plugins/compress.js';
 import { resolveClientIp } from './security/clientIp.js';
 import { authRoutes } from './modules/auth/auth.routes.js';
 import { userRoutes } from './modules/users/users.routes.js';
@@ -108,6 +109,11 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   });
 
   await app.register(authPlugin);
+
+  // P3.3: transparent gzip/brotli for JSON responses — registered after the
+  // security headers hook so headers are set first, then the body is
+  // compressed on the way out.
+  await compressResponses(app);
 
   // WebSocket support is registered at the root so the upgrade handler and
   // the `injectWS` test helper are available on the whole instance.

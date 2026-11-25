@@ -190,6 +190,16 @@ CASE-UPDATE), чтобы не гонять N+1 запросов на кажды�
 Размер чанка выбран так, чтобы каждый statement оставался далеко под лимитом
 параметров драйвера (~32k SQLite, 65k PostgreSQL); хелпер — `utils/arrays.ts`.
 
+### Компрессия ответов (P3.3)
+
+Прозрачный `onSend`-хук (`plugins/compress.ts`, без новых зависимостей,
+`node:zlib`) сжимает JSON/text-ответы: brotli → gzip → deflate по
+`Accept-Encoding` клиента. Сжатие только для ответов ≥ 1 КБ, только когда
+действительно уменьшает размер, и никогда поверх уже сжатого ответа
+(stream/WebSocket не трогаются). `Vary: Accept-Encoding` добавляется к
+существующему Vary-заголовку. Крупные ответы (`/api/topology`,
+`/api/monitoring/overview`, `/api/events`) выигрывают 10–20× на сети.
+
 ### Индексы горячих чтений (P3.2, миграция 007)
 
 - `idx_metrics_host_name_id (host_id, name, id)` — овервью-дашборд
