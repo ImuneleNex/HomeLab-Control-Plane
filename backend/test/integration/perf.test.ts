@@ -359,4 +359,66 @@ describe('batched writes instead of N+1 (P3.1)', () => {
     // statements. After: the 4 history rows arrive in one multi-row INSERT = 4.
     expect(count()).toBeLessThan(6);
   });
+
+  it('upsertDiscovered refreshes existing devices with one batched UPDATE (P3.8)', async () => {
+    const { DevicesService } = await import('../../src/modules/devices/devices.service.js');
+    const { EventsService } = await import('../../src/modules/events/events.service.js');
+
+    // Seed 4 existing devices, then re-discover them with changed fields.
+    const seed: DiscoveredDevice[] = [1, 2, 3, 4].map((i) => ({
+      ip: `10.90.0.${i}`,
+      mac: `aa:bb:cc:dd:ee:0${i}`,
+      hostname: `old-${i}`,
+      vendor: 'OldVendor',
+      deviceType: 'switch',
+      os: 'TestOS',
+      status: 'offline',
+      latencyMs: 1,
+      metadata: {},
+    }));
+    await new DevicesService(t.db, new EventsService(t.db, t.bus)).upsertDiscovered(seed, null);
+
+    const refresh: DiscoveredDevice[] = [1, 2, 3, 4].map((i) => ({
+      ip: `10.90.0.${i}`,
+      mac: `aa:bb:cc:dd:ee:0${i}`,
+      hostname: `new-${i}`,
+      vendor: 'NewVendor',
+      deviceType: 'switch',
+      os: 'TestOS',
+      status: 'online',
+      latencyMs: 1,
+      metadata: { vlan: i },
+    }));
+
+    const { db, count } = countStatements(t.db);
+    expect(await new DevicesService(db, new EventsService(t.db, t.bus)).upsertDiscovered(refresh, null)).toBe(0);
+
+    const rows = await t.db.query<{ ip: string; hostname: string; vendor: string; status: string }>(
+      "SELECT ip, hostname, vendor, status FROM devices WHERE ip LIKE '10.90.0.%' ORDER BY ip",
+    );
+    expect(rows.map((r) => r.hostname)).toEqual(['new-1', 'new-2', 'new-3', 'new-4']);
+    expect(rows.map((r) => r.vendor)).toEqual(['NewVendor', 'NewVendor', 'NewVendor', 'NewVendor']);
+    expect(rows.every((r) => r.status === 'online')).toBe(true);
+
+    // Before P3.8: 1 IN-SELECT + 4 UPDATEs = 5 statements; after: 1 + 1 = 2.
+    expect(count()).toBeLessThan(5);
+
+    // Empty discovered fields must preserve the stored values (CASE logic).
+    const blank: DiscoveredDevice[] = [1, 2, 3, 4].map((i) => ({
+      ip: `10.90.0.${i}`,
+      mac: '',
+      hostname: '',
+      vendor: '',
+      deviceType: 'switch',
+      os: 'TestOS',
+      status: 'online',
+      latencyMs: 1,
+      metadata: {},
+    }));
+    await new DevicesService(t.db, new EventsService(t.db, t.bus)).upsertDiscovered(blank, null);
+    const afterBlank = await t.db.query<{ hostname: string; vendor: string }>(
+      "SELECT hostname, vendor FROM devices WHERE ip LIKE '10.90.0.%'",
+    );
+    expect(afterBlank.every((r) => r.hostname.startsWith('new-') && r.vendor === 'NewVendor')).toBe(true);
+  });
 });

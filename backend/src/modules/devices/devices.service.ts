@@ -92,46 +92,49 @@ export class DevicesService {
 
     let created = 0;
     const toInsert: Array<{ d: DiscoveredDevice; subnet: string }> = [];
+    const toUpdate: Array<{ id: number; d: DiscoveredDevice; subnet: string }> = [];
     for (const d of devices) {
       const subnet = deriveSubnet(d.ip);
       const existingId = idByIp.get(d.ip);
-      if (existingId !== undefined) {
-        const existing = { id: existingId };
-        await this.db.execute(
-          `UPDATE devices SET
-             mac = CASE WHEN ? = '' THEN mac ELSE ? END,
-             hostname = CASE WHEN ? = '' THEN hostname ELSE ? END,
-             vendor = CASE WHEN ? = '' THEN vendor ELSE ? END,
-             device_type = ?, os = ?, status = ?, last_seen_at = ?,
-             model = CASE WHEN ? = '' THEN model ELSE ? END,
-             type_source = CASE WHEN ? = 'unknown' THEN type_source ELSE ? END,
-             type_confidence = CASE WHEN ? = 0 THEN type_confidence ELSE ? END,
-             metadata = ?, subnet = ?, updated_at = ?
-           WHERE id = ?`,
-          [
-            d.mac, d.mac,
-            d.hostname, d.hostname,
-            d.vendor, d.vendor,
-            d.deviceType,
-            d.os,
-            d.status,
-            now,
-            d.model ?? '',
-            d.model ?? '',
-            d.typeSource ?? 'unknown',
-            d.typeSource ?? 'unknown',
-            d.typeConfidence ?? 0,
-            d.typeConfidence ?? 0,
-            JSON.stringify(d.metadata),
-            subnet,
-            now,
-            existing.id,
-          ],
-        );
-      } else {
+      if (existingId !== undefined) toUpdate.push({ id: existingId, d, subnet });
+      else {
         created++;
         toInsert.push({ d, subnet });
       }
+    }
+
+    // P3.8: refresh existing devices with ONE multi-row CASE-UPDATE per chunk
+    // instead of one UPDATE per device (a /16 scan re-checks hundreds of known
+    // IPs). Each column keeps its old per-row semantics: non-empty discovered
+    // values win, empty ones leave the stored value untouched, and the
+    // type_source/type_confidence provenance guards still apply.
+    for (const chunk of chunkArr(toUpdate, 250)) {
+      const sets: string[] = [];
+      const params: unknown[] = [];
+      // CASE id WHEN ? THEN <valueExpr> ... ELSE <col> END
+      const addCaseCol = (col: string, valueExpr: string, valueParams: (e: { id: number; d: DiscoveredDevice; subnet: string }) => unknown[]): void => {
+        sets.push(`${col} = CASE id ${chunk.map(() => `WHEN ? THEN ${valueExpr}`).join(' ')} ELSE ${col} END`);
+        for (const e of chunk) params.push(e.id, ...valueParams(e));
+      };
+      addCaseCol('mac', `CASE WHEN ? = '' THEN mac ELSE ? END`, (e) => [e.d.mac, e.d.mac]);
+      addCaseCol('hostname', `CASE WHEN ? = '' THEN hostname ELSE ? END`, (e) => [e.d.hostname, e.d.hostname]);
+      addCaseCol('vendor', `CASE WHEN ? = '' THEN vendor ELSE ? END`, (e) => [e.d.vendor, e.d.vendor]);
+      addCaseCol('device_type', '?', (e) => [e.d.deviceType]);
+      addCaseCol('os', '?', (e) => [e.d.os]);
+      addCaseCol('status', '?', (e) => [e.d.status]);
+      addCaseCol('model', `CASE WHEN ? = '' THEN model ELSE ? END`, (e) => [e.d.model ?? '', e.d.model ?? '']);
+      addCaseCol('type_source', `CASE WHEN ? = 'unknown' THEN type_source ELSE ? END`, (e) => [e.d.typeSource ?? 'unknown', e.d.typeSource ?? 'unknown']);
+      addCaseCol('type_confidence', `CASE WHEN ? = 0 THEN type_confidence ELSE ? END`, (e) => [e.d.typeConfidence ?? 0, e.d.typeConfidence ?? 0]);
+      addCaseCol('metadata', '?', (e) => [JSON.stringify(e.d.metadata)]);
+      addCaseCol('subnet', '?', (e) => [e.subnet]);
+      sets.push('last_seen_at = ?');
+      params.push(now);
+      sets.push('updated_at = ?');
+      params.push(now);
+      await this.db.execute(
+        `UPDATE devices SET ${sets.join(', ')} WHERE id IN (${chunk.map(() => '?').join(',')})`,
+        [...params, ...chunk.map((e) => e.id)],
+      );
     }
 
     // P3.1: one multi-row INSERT per chunk for every new device, then a single
