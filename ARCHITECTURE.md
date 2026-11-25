@@ -190,6 +190,18 @@ CASE-UPDATE), чтобы не гонять N+1 запросов на кажды�
 Размер чанка выбран так, чтобы каждый statement оставался далеко под лимитом
 параметров драйвера (~32k SQLite, 65k PostgreSQL); хелпер — `utils/arrays.ts`.
 
+### Индексы горячих чтений (P3.2, миграция 007)
+
+- `idx_metrics_host_name_id (host_id, name, id)` — овервью-дашборд
+  (`latestByHost`: `GROUP BY host_id, name` + `MAX(id)`) и списки метрик хоста;
+  прежний `(host_id, name, collected_at)` не покрывал `MAX(id)`.
+- `idx_alerts_rule_source (rule_id, source_type, source_id, id)` — upsert/cooldown
+ -лукап на каждой оценке правила (`ORDER BY id DESC LIMIT 1`); хвостовой `id`
+  даёт порядок без сортировки.
+- `idx_topology_edges_src_tgt (source_node_id, target_node_id)` — дедупликация
+  рёбер и `findEdgeBetween`; выраженческий `uq_topology_edges_pair` (MIN/MAX)
+  равенства по колонкам не обслуживает.
+
 ## Масштабируемость и отказоустойчивость
 
 - PostgreSQL — основная БД; SQLite — для разработки и тестов (`DB_DRIVER`).

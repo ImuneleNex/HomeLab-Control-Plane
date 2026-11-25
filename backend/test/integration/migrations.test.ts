@@ -184,7 +184,8 @@ describe('database migrations', () => {
 
   it(`deduplicates legacy duplicate device IPs when 006 applies (${driver})`, async () => {
     const legacy = await freshDb();
-    await runMigrations(legacy, driver); // 1..6
+    await runMigrations(legacy, driver); // 1..7
+    await rollbackLast(legacy, driver); // 007
     await rollbackLast(legacy, driver); // 006 → 005-era schema (no UNIQUE ip yet)
     const now = new Date().toISOString();
     await legacy.execute(`INSERT INTO devices (name, ip, created_at, updated_at) VALUES ('dup-old', '10.9.9.9', ?, ?)`, [
@@ -208,6 +209,18 @@ describe('database migrations', () => {
     expect(again).toEqual([]);
   });
 
+  it(`adds hot-read indexes (007) (${driver})`, async () => {
+    // P3.2: the three hot lookups must be backed by composite indexes —
+    // metrics GROUP BY + MAX(id) (overview), the alert upsert/cooldown
+    // lookup, and edge pair equality (dedupe / findEdgeBetween).
+    const metricsIdx = await indexNames(db, 'metrics');
+    expect(metricsIdx).toContain('idx_metrics_host_name_id');
+    const alertsIdx = await indexNames(db, 'alerts');
+    expect(alertsIdx).toContain('idx_alerts_rule_source');
+    const edgesIdx = await indexNames(db, 'topology_edges');
+    expect(edgesIdx).toContain('idx_topology_edges_src_tgt');
+  });
+
   it(`records applied versions (${driver})`, async () => {
     const rows = await db.query<{ version: number; name: string }>('SELECT version, name FROM schema_migrations');
     expect(rows).toEqual([
@@ -217,6 +230,7 @@ describe('database migrations', () => {
       { version: 4, name: 'security' },
       { version: 5, name: 'alert_ack' },
       { version: 6, name: 'fk_unique' },
+      { version: 7, name: 'indexes' },
     ]);
   });
 });
@@ -225,12 +239,13 @@ describe('migration rollback (down scripts)', () => {
   it(`reverses the topology fixes schema on rollback (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 007
     await rollbackLast(db, driver); // 006
     await rollbackLast(db, driver); // 005
     await rollbackLast(db, driver); // 004
     await rollbackLast(db, driver); // 003
 
-    // Markers for 005, 004 and 003 are gone.
+    // Markers for 007, 006, 005, 004 and 003 are gone.
     const rows = await db.query<{ version: number }>('SELECT version FROM schema_migrations');
     expect(rows).toEqual([
       { version: 1 },
@@ -262,6 +277,7 @@ describe('migration rollback (down scripts)', () => {
   it(`reverses the topology upgrade schema on a second rollback (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 007
     await rollbackLast(db, driver); // 006
     await rollbackLast(db, driver); // 005
     await rollbackLast(db, driver); // 004
@@ -298,6 +314,7 @@ describe('migration rollback (down scripts)', () => {
   it(`re-applies rolled back migrations cleanly (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 007
     await rollbackLast(db, driver); // 006
     await rollbackLast(db, driver); // 005
     await rollbackLast(db, driver); // 004
@@ -305,7 +322,7 @@ describe('migration rollback (down scripts)', () => {
     await rollbackLast(db, driver); // 002
 
     const applied = await runMigrations(db, driver);
-    expect(applied).toEqual(['2_topology_upgrade', '3_topology_fixes', '4_security', '5_alert_ack', '6_fk_unique']);
+    expect(applied).toEqual(['2_topology_upgrade', '3_topology_fixes', '4_security', '5_alert_ack', '6_fk_unique', '7_indexes']);
 
     const nodeCols = await columnNames(db, 'topology_nodes');
     expect(nodeCols).toContain('hidden');
@@ -320,6 +337,7 @@ describe('migration rollback (down scripts)', () => {
   it(`rolls back the full schema to an empty database (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 007
     await rollbackLast(db, driver); // 006
     await rollbackLast(db, driver); // 005
     await rollbackLast(db, driver); // 004
