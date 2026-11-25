@@ -537,4 +537,60 @@ describe('batched writes instead of N+1 (P3.1)', () => {
     expect(results.length).toBeGreaterThan(500);
     expect(results.some((r) => r.sourceId === Number(tail!.id))).toBe(true);
   });
+
+  it('event handling reads automations from cache, not one SELECT per event (P3.11)', async () => {
+    const { AutomationService } = await import('../../src/modules/automation/automation.service.js');
+    const { MetricsService } = await import('../../src/modules/monitoring/metrics.service.js');
+    const { StorageService } = await import('../../src/modules/storage/storage.service.js');
+    const { DevicesService } = await import('../../src/modules/devices/devices.service.js');
+    const { EventsService } = await import('../../src/modules/events/events.service.js');
+    const { AlertsService } = await import('../../src/modules/alerts/alerts.service.js');
+
+    // Seed one enabled event-triggered automation directly (bypasses the CRUD
+    // route so the statement counter starts clean).
+    const now = new Date().toISOString();
+    await t.db.execute(
+      `INSERT INTO automations
+         (name, description, trigger, condition, actions, enabled,
+          max_executions_per_hour, cooldown_seconds, created_at, updated_at)
+       VALUES (?, '', ?, '{}', '[]', 1, 10, 60, ?, ?)`,
+      ['P3.11 cache test', JSON.stringify({ type: 'event', eventType: 'device.offline' }), now, now],
+    );
+
+    const { db, count } = countStatements(t.db);
+    const events = new EventsService(db, t.bus);
+    const automation = new AutomationService(
+      db,
+      t.bus,
+      events,
+      new MetricsService(db),
+      new DevicesService(db, events),
+      new StorageService(db),
+      new AlertsService(db, events, new MetricsService(db), new DevicesService(db, events), new StorageService(db)),
+    );
+    automation.start();
+    try {
+      // Events that do NOT match the trigger: onEvent only runs the cached
+      // list() per event — no evaluateAndRun, no budget SELECT.
+      for (let i = 0; i < 5; i++) {
+        t.bus.publish({
+          type: 'perf.p3.11.ignore',
+          severity: 'info',
+          sourceType: 'test',
+          sourceId: 'x',
+          message: 'x',
+        });
+        // Wait for the async handler to FULLY finish (cache warm) before the
+        // next event. publish itself is synchronous, and on Postgres the
+        // handler's list() resolves on an I/O macrotask — setImmediate can
+        // fire before that, so a setTimeout tick is needed. This mirrors
+        // production: emitters await their DB work between events.
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      // Before P3.11: 1 SELECT per event = 5; after: 1 SELECT (cache hit).
+      expect(count()).toBeLessThan(5);
+    } finally {
+      automation.stop();
+    }
+  });
 });

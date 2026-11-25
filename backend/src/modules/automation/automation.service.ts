@@ -64,6 +64,8 @@ export class AutomationService {
   private sustained = new Map<string, number>();
   /** Last evaluation time per interval-automation id (P2.6). */
   private intervalLastRun = new Map<number, number>();
+  /** P3.11: cached enabled automations for the engine loops (see cachedList). */
+  private automationsCache: AutomationRecord[] | null = null;
 
   constructor(
     private db: Db,
@@ -126,6 +128,7 @@ export class AutomationService {
       sourceId: id,
       message: `Создан сценарий автоматизации «${input.name}»`,
     });
+    this.invalidateAutomationsCache();
     this.refreshSubscriptions();
     return (await this.get(id))!;
   }
@@ -155,12 +158,14 @@ export class AutomationService {
     params.push(nowIso());
     params.push(id);
     await this.db.execute(`UPDATE automations SET ${sets.join(', ')} WHERE id = ?`, params);
+    this.invalidateAutomationsCache();
     this.refreshSubscriptions();
     return this.get(id);
   }
 
   async delete(id: number): Promise<boolean> {
     const result = await this.db.execute('DELETE FROM automations WHERE id = ?', [id]);
+    this.invalidateAutomationsCache();
     this.refreshSubscriptions();
     return result.changes > 0;
   }
@@ -253,8 +258,26 @@ export class AutomationService {
     });
   }
 
+  /**
+   * P3.11: engine loops read automations from an in-memory cache instead of
+   * one `list()` SELECT per event — during an event storm (hundreds of
+   * device.offline events) the old code issued one SELECT per event against a
+   * table that only changes via the CRUD routes below. Every mutating method
+   * invalidates the cache, so the snapshot can never go stale.
+   */
+  private async cachedList(): Promise<AutomationRecord[]> {
+    if (this.automationsCache === null) {
+      this.automationsCache = await this.list();
+    }
+    return this.automationsCache;
+  }
+
+  private invalidateAutomationsCache(): void {
+    this.automationsCache = null;
+  }
+
   private async onEvent(event: DomainEvent): Promise<void> {
-    const automations = (await this.list()).filter((a) => a.enabled);
+    const automations = (await this.cachedList()).filter((a) => a.enabled);
     for (const automation of automations) {
       const trigger = automation.trigger;
       if (trigger.type !== 'event') continue;
@@ -264,7 +287,7 @@ export class AutomationService {
   }
 
   private async runIntervalAutomations(): Promise<void> {
-    const automations = (await this.list()).filter((a) => a.enabled && a.trigger.type === 'interval');
+    const automations = (await this.cachedList()).filter((a) => a.enabled && a.trigger.type === 'interval');
     const now = Date.now();
     for (const automation of automations) {
       // P2.6: respect trigger.intervalSeconds — do not evaluate an interval
