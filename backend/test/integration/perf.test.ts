@@ -421,4 +421,66 @@ describe('batched writes instead of N+1 (P3.1)', () => {
     );
     expect(afterBlank.every((r) => r.hostname.startsWith('new-') && r.vendor === 'NewVendor')).toBe(true);
   });
+
+  it('evaluateAll pre-fetches existing alerts per rule, not per result (P3.9)', async () => {
+    const { AlertsService } = await import('../../src/modules/alerts/alerts.service.js');
+    const { MetricsService } = await import('../../src/modules/monitoring/metrics.service.js');
+    const { StorageService } = await import('../../src/modules/storage/storage.service.js');
+    const { DevicesService } = await import('../../src/modules/devices/devices.service.js');
+    const { EventsService } = await import('../../src/modules/events/events.service.js');
+
+    // 4 online devices + a device rule that fires on every one of them.
+    const now = new Date().toISOString();
+    for (const i of [1, 2, 3, 4]) {
+      await t.db.execute(
+        `INSERT INTO devices
+           (name, ip, mac, hostname, vendor, device_type, os, status, source,
+            is_managed, is_monitored, model, type_source, type_confidence,
+            subnet, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
+         VALUES (?, ?, '', '', '', 'server', '', 'online', 'manual', 0, 0, '', 'manual', 1, '', '{}', ?, ?, ?, ?, NULL)`,
+        [`dev-${i}`, `10.91.0.${i}`, now, now, now, now],
+      );
+    }
+    const events = new EventsService(t.db, t.bus);
+    const alerts = new AlertsService(
+      t.db,
+      events,
+      new MetricsService(t.db),
+      new DevicesService(t.db, events),
+      new StorageService(t.db),
+    );
+    const rule = await alerts.createRule({
+      name: 'All online',
+      severity: 'warning',
+      condition: { type: 'device', state: 'online' },
+      enabled: true,
+      cooldownSeconds: 0,
+      throttleSeconds: 3600, // keep the steady-state pass inside the throttle window
+    });
+
+    // Run every pass through the SAME wrapped service — sustainedFor state is
+    // per-instance, so a fresh instance would start the 2-pass cycle over.
+    // Pass 1 records sustained starts; pass 2 fires → alerts are created;
+    // pass 3 re-arms sustainedFor; pass 4 fires again and every result hits
+    // the existence/throttle path.
+    const { db, count } = countStatements(t.db);
+    const wrapped = new AlertsService(
+      db,
+      events,
+      new MetricsService(t.db),
+      new DevicesService(t.db, events),
+      new StorageService(t.db),
+    );
+    await wrapped.evaluateAll();
+    await wrapped.evaluateAll();
+    await wrapped.evaluateAll();
+    const before = count();
+    const created = await wrapped.evaluateAll();
+    expect(created).toHaveLength(0);
+
+    // Only AlertsService's own DB statements are counted (metrics/devices/
+    // storage run on the unwrapped db). Before P3.9: listRules(1) + N×
+    // existence SELECT = 1+N. After: listRules(1) + two bulk SELECTs = 3.
+    expect(count() - before).toBeLessThan(5);
+  });
 });

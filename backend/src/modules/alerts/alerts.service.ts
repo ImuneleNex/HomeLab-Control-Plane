@@ -1,5 +1,5 @@
 import type { Db } from '../../db/index.js';
-import { nowIso, nullSafeEq } from '../../db/index.js';
+import { nowIso } from '../../db/index.js';
 import type { EventsService } from '../events/events.service.js';
 import { MetricsService } from '../monitoring/metrics.service.js';
 import { DevicesService } from '../devices/devices.service.js';
@@ -323,8 +323,15 @@ export class AlertsService {
     for (const rule of rules) {
       try {
         const results = await this.evaluateRule(rule);
+        if (results.length === 0) continue;
+        // P3.9: fetch the rule's existing open and resolved alerts with ONE
+        // bulk SELECT each, instead of 2 SELECTs per condition result — during
+        // an alert storm (e.g. an outage flips 300 devices) this replaces
+        // 2×N queries per 15 s pass with 2 queries.
+        const openByKey = await this.loadAlertsByKey(rule.id, "status IN ('open', 'acknowledged')");
+        const resolvedByKey = await this.loadAlertsByKey(rule.id, "status = 'resolved'");
         for (const res of results) {
-          const alert = await this.upsertAlert(rule, res);
+          const alert = await this.upsertAlert(rule, res, openByKey, resolvedByKey);
           if (alert) created.push(alert);
         }
       } catch (err) {
@@ -332,6 +339,30 @@ export class AlertsService {
       }
     }
     return created;
+  }
+
+  /**
+   * Latest alert per (source_type, source_id) matching `statusPred`.
+   * P3.9: replaces the per-result existence/cooldown SELECTs in upsertAlert.
+   */
+  private async loadAlertsByKey(
+    ruleId: number,
+    statusPred: string,
+  ): Promise<Map<string, { id: number; last_occurred_at: string }>> {
+    const rows = await this.db.query<Record<string, unknown>>(
+      `SELECT source_type, source_id, id, last_occurred_at
+       FROM alerts WHERE rule_id = ? AND ${statusPred}`,
+      [ruleId],
+    );
+    const byKey = new Map<string, { id: number; last_occurred_at: string }>();
+    for (const r of rows) {
+      const key = `${String(r.source_type)}:${r.source_id === null ? 'null' : String(r.source_id)}`;
+      const existing = byKey.get(key);
+      if (!existing || Number(r.id) > existing.id) {
+        byKey.set(key, { id: Number(r.id), last_occurred_at: String(r.last_occurred_at ?? '') });
+      }
+    }
+    return byKey;
   }
 
   async evaluateRule(rule: AlertRule): Promise<ConditionResult> {
@@ -479,15 +510,15 @@ export class AlertsService {
   private async upsertAlert(
     rule: AlertRule,
     res: ConditionResult[number],
+    openByKey: Map<string, { id: number; last_occurred_at: string }>,
+    resolvedByKey: Map<string, { id: number; last_occurred_at: string }>,
   ): Promise<AlertRecord | undefined> {
     const sourceId = res.sourceId === null ? null : Number(res.sourceId);
     const now = nowIso();
-    const params: unknown[] = [rule.id, res.sourceType];
-    const srcPred = nullSafeEq(this.db.dialect, 'source_id', sourceId, params);
-    const existing = await this.db.queryOne<{ id: number; status: string; last_occurred_at: string }>(
-      `SELECT id, status, last_occurred_at FROM alerts WHERE rule_id = ? AND source_type = ? AND ${srcPred} AND status IN (?, ?) ORDER BY id DESC LIMIT 1`,
-      [...params, 'open', 'acknowledged'],
-    );
+    // P3.9: existence and cooldown come from the per-rule bulk maps instead of
+    // one SELECT per result; the key matches loadAlertsByKey's `type:value`.
+    const key = `${res.sourceType}:${sourceId === null ? 'null' : String(sourceId)}`;
+    const existing = openByKey.get(key);
     if (existing) {
       // P2.5: throttle last_occurred_at updates — repeated evaluations within
       // throttleSeconds of the last recorded occurrence must not bump it
@@ -503,12 +534,7 @@ export class AlertsService {
       return undefined;
     }
     // Cooldown: avoid re-creating after resolution too quickly
-    const cooldownParams: unknown[] = [rule.id, res.sourceType];
-    const cooldownSrcPred = nullSafeEq(this.db.dialect, 'source_id', sourceId, cooldownParams);
-    const cooldownFrom = await this.db.queryOne<{ last_occurred_at: string }>(
-      `SELECT last_occurred_at FROM alerts WHERE rule_id = ? AND source_type = ? AND ${cooldownSrcPred} AND status = ? ORDER BY id DESC LIMIT 1`,
-      [...cooldownParams, 'resolved'],
-    );
+    const cooldownFrom = resolvedByKey.get(key);
     if (cooldownFrom && Date.now() - Date.parse(cooldownFrom.last_occurred_at) < rule.cooldownSeconds * 1000) {
       return undefined;
     }
