@@ -120,6 +120,33 @@ export class StorageService {
     return rows.map(mapFs);
   }
 
+  /**
+   * Filesystems for many hosts in one pass, grouped by host.
+   *
+   * P3.6: the alerts evaluator's storage rule previously fetched filesystems
+   * per host (1 SELECT each, every 15s); this replaces that N+1 with one
+   * chunked `IN (...)` SELECT.
+   */
+  async filesystemsForHosts(hostIds: readonly number[]): Promise<Map<number, FilesystemRecord[]>> {
+    const byHost = new Map<number, FilesystemRecord[]>();
+    for (const chunk of chunkArr(hostIds, 500)) {
+      const rows = await this.db.query<Record<string, unknown>>(
+        `SELECT id, host_id, mount_point, device, fs_type, total_bytes, used_bytes, free_bytes, updated_at
+         FROM storage_filesystems
+         WHERE host_id IN (${chunk.map(() => '?').join(', ')})
+         ORDER BY host_id, mount_point`,
+        chunk,
+      );
+      for (const r of rows) {
+        const fs = mapFs(r);
+        const list = byHost.get(fs.hostId);
+        if (list) list.push(fs);
+        else byHost.set(fs.hostId, [fs]);
+      }
+    }
+    return byHost;
+  }
+
   async summary(): Promise<Array<{ hostId: number; totalBytes: number; usedBytes: number; disks: number; smartFailures: number }>> {
     // `smart_ok` lives on storage_disks, not on storage_filesystems — aggregate
     // both tables separately and merge per host (works for postgres + sqlite).

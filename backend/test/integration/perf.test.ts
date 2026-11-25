@@ -258,4 +258,76 @@ describe('batched writes instead of N+1 (P3.1)', () => {
     // CASE-UPDATE keeps the whole sync at 3 statements.
     expect(count()).toBeLessThan(6);
   });
+
+  it('storage alert rule reads all hosts filesystems in one query (P3.6)', async () => {
+    const { AlertsService } = await import('../../src/modules/alerts/alerts.service.js');
+    const { MetricsService } = await import('../../src/modules/monitoring/metrics.service.js');
+    const { StorageService } = await import('../../src/modules/storage/storage.service.js');
+    const { DevicesService } = await import('../../src/modules/devices/devices.service.js');
+    const { EventsService } = await import('../../src/modules/events/events.service.js');
+
+    // 4 managed hosts, each with one filesystem at 10% usage.
+    const now = new Date().toISOString();
+    for (const hid of [51, 52, 53, 54]) {
+      await ensureManagedHost(t.db, hid);
+      await t.db.execute(
+        `INSERT INTO storage_filesystems (host_id, mount_point, device, fs_type, total_bytes, used_bytes, free_bytes, updated_at)
+         VALUES (?, '/', '/dev/x', 'ext4', 1000, 100, 900, ?)`,
+        [hid, now],
+      );
+    }
+
+    // Rule targets every host (no hostId) with an unreachable threshold, so the
+    // evaluation scans all filesystems but never creates an alert.
+    const events = new EventsService(t.db, t.bus);
+    const alerts = new AlertsService(
+      t.db,
+      events,
+      new MetricsService(t.db),
+      new DevicesService(t.db, events),
+      new StorageService(t.db),
+    );
+    await alerts.createRule({
+      name: 'Disk near-full',
+      severity: 'warning',
+      condition: { type: 'storage', op: '>', threshold: 99 },
+      enabled: true,
+      cooldownSeconds: 0,
+    });
+
+    // Re-run with a statement counter around the whole evaluation.
+    const { db, count } = countStatements(t.db);
+    const wrapped = new AlertsService(
+      db,
+      events,
+      new MetricsService(t.db),
+      new DevicesService(t.db, events),
+      new StorageService(db),
+    );
+    const created = await wrapped.evaluateAll();
+    expect(created).toHaveLength(0);
+
+    // Before P3.6: listRules(1) + managed_hosts(1) + filesystems per host(4) =
+    // 6 statements. After: one filesystemsForHosts IN (...) replaces the loop.
+    expect(count()).toBeLessThan(6);
+  });
+
+  it('filesystemsForHosts returns every host with one IN query (P3.6)', async () => {
+    const { StorageService } = await import('../../src/modules/storage/storage.service.js');
+    const now = new Date().toISOString();
+    for (const hid of [61, 62, 63, 64]) {
+      await ensureManagedHost(t.db, hid);
+      await t.db.execute(
+        `INSERT INTO storage_filesystems (host_id, mount_point, device, fs_type, total_bytes, used_bytes, free_bytes, updated_at)
+         VALUES (?, '/', '/dev/x', 'ext4', 1000, 100, 900, ?)`,
+        [hid, now],
+      );
+    }
+
+    const { db, count } = countStatements(t.db);
+    const byHost = await new StorageService(db).filesystemsForHosts([61, 62, 63, 64]);
+    expect([...byHost.keys()].sort((a, b) => a - b)).toEqual([61, 62, 63, 64]);
+    expect(byHost.get(63)?.[0]?.mountPoint).toBe('/');
+    expect(count()).toBe(1); // one chunked IN (...) SELECT for all four hosts
+  });
 });

@@ -397,8 +397,11 @@ export class AlertsService {
     const mount = String(cond.mount ?? '');
     const metric = String(cond.metric ?? 'disk.usage_percent');
     const hosts = hostId ? [hostId] : (await this.db.query<{ id: number }>('SELECT id FROM managed_hosts')).map((h) => Number(h.id));
+    // P3.6: fetch every target host's filesystems in ONE batched query instead
+    // of one SELECT per host (the evaluator runs every 15s).
+    const byHost = await this.storage.filesystemsForHosts(hosts);
     for (const hid of hosts) {
-      const fss = await this.storage.filesystems(hid);
+      const fss = byHost.get(hid) ?? [];
       for (const fs of fss) {
         if (mount && fs.mountPoint !== mount) continue;
         const value =
