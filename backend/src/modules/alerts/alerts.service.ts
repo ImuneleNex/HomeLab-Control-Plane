@@ -2,7 +2,7 @@ import type { Db } from '../../db/index.js';
 import { nowIso } from '../../db/index.js';
 import type { EventsService } from '../events/events.service.js';
 import { MetricsService } from '../monitoring/metrics.service.js';
-import { DevicesService } from '../devices/devices.service.js';
+import { DevicesService, type DeviceRecord } from '../devices/devices.service.js';
 import { StorageService } from '../storage/storage.service.js';
 import { encryptSecret, decryptSecret } from '../../security/encryption.js';
 import { assertSafeUrl } from '../../security/ssrf.js';
@@ -320,9 +320,18 @@ export class AlertsService {
   async evaluateAll(): Promise<AlertRecord[]> {
     const rules = (await this.listRules()).filter((r) => r.enabled);
     const created: AlertRecord[] = [];
+    // P3.12: load the device inventory ONCE per 15 s pass — with N device
+    // rules, the old code ran listAll() (2+ SELECTs) per rule, i.e. N× more
+    // reads of the same table. The snapshot is shared by every rule in this
+    // pass; mutations invalidate nothing here because evaluateAll runs on the
+    // same cadence as the watchdog and always re-reads the next pass.
+    const needsDevices = rules.some(
+      (r) => (r.condition as Record<string, unknown> | undefined)?.type === 'device',
+    );
+    const devices = needsDevices ? await this.devices.listAll() : undefined;
     for (const rule of rules) {
       try {
-        const results = await this.evaluateRule(rule);
+        const results = await this.evaluateRule(rule, devices);
         if (results.length === 0) continue;
         // P3.9: fetch the rule's existing open and resolved alerts with ONE
         // bulk SELECT each, instead of 2 SELECTs per condition result — during
@@ -365,11 +374,11 @@ export class AlertsService {
     return byKey;
   }
 
-  async evaluateRule(rule: AlertRule): Promise<ConditionResult> {
+  async evaluateRule(rule: AlertRule, devices?: DeviceRecord[]): Promise<ConditionResult> {
     const cond = rule.condition as Record<string, any>;
     const type = cond.type as string;
     if (type === 'metric') return this.evalMetricRule(rule, cond);
-    if (type === 'device') return this.evalDeviceRule(rule, cond);
+    if (type === 'device') return this.evalDeviceRule(rule, cond, devices);
     if (type === 'storage') return this.evalStorageRule(rule, cond);
     if (type === 'docker') return this.evalDockerRule(rule, cond);
     return [];
@@ -399,13 +408,18 @@ export class AlertsService {
     return results;
   }
 
-  private async evalDeviceRule(rule: AlertRule, cond: Record<string, any>): Promise<ConditionResult> {
+  private async evalDeviceRule(
+    rule: AlertRule,
+    cond: Record<string, any>,
+    devices?: DeviceRecord[],
+  ): Promise<ConditionResult> {
     const results: ConditionResult = [];
     // P3.10: page through ALL devices — the old `list({limit:500})` silently
     // skipped devices beyond the first 500 (status-ordered), so device rules
-    // never saw part of the inventory.
-    const devices = await this.devices.listAll();
-    const target = cond.deviceId ? devices.filter((d) => d.id === Number(cond.deviceId)) : devices;
+    // never saw part of the inventory. P3.12: evaluateAll passes the shared
+    // per-pass snapshot; standalone calls fall back to a fresh listAll().
+    const all = devices ?? (await this.devices.listAll());
+    const target = cond.deviceId ? all.filter((d) => d.id === Number(cond.deviceId)) : all;
     const want = String(cond.state ?? 'offline'); // 'online' | 'offline'
     for (const device of target) {
       const matches = device.status === want;

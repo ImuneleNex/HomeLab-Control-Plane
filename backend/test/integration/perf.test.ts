@@ -593,4 +593,70 @@ describe('batched writes instead of N+1 (P3.1)', () => {
       automation.stop();
     }
   });
+
+  it('evaluateAll shares one device inventory read across all device rules (P3.12)', async () => {
+    const { AlertsService } = await import('../../src/modules/alerts/alerts.service.js');
+    const { MetricsService } = await import('../../src/modules/monitoring/metrics.service.js');
+    const { StorageService } = await import('../../src/modules/storage/storage.service.js');
+    const { DevicesService } = await import('../../src/modules/devices/devices.service.js');
+    const { EventsService } = await import('../../src/modules/events/events.service.js');
+
+    // Isolate: earlier tests in this file seed devices (P3.10 adds 510) and
+    // rules (P3.6 storage rule would run 2 more SELECTs per pass), which would
+    // break the exact statement count.
+    await t.db.execute('DELETE FROM devices');
+    await t.db.execute('DELETE FROM alert_rules');
+
+    // 4 devices (one page) so listAll() is exactly one page + tail probe.
+    const now = new Date().toISOString();
+    for (const i of [1, 2, 3, 4]) {
+      await t.db.execute(
+        `INSERT INTO devices
+           (name, ip, mac, hostname, vendor, device_type, os, status, source,
+            is_managed, is_monitored, model, type_source, type_confidence,
+            subnet, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
+         VALUES (?, ?, '', '', '', 'server', '', 'online', 'manual', 0, 0, '', 'manual', 1, '', '{}', ?, ?, ?, ?, NULL)`,
+        [`dev-${i}`, `10.93.0.${i}`, now, now, now, now],
+      );
+    }
+    const events = new EventsService(t.db, t.bus);
+    const alerts = new AlertsService(
+      t.db,
+      events,
+      new MetricsService(t.db),
+      new DevicesService(t.db, events),
+      new StorageService(t.db),
+    );
+    // Five device rules with a state no device has → no results, so the pass
+    // only exercises the device inventory read (no upsert/loadAlertsByKey).
+    for (let i = 0; i < 5; i++) {
+      await alerts.createRule({
+        name: `No match ${i}`,
+        severity: 'warning',
+        condition: { type: 'device', state: 'offline' },
+        enabled: true,
+        cooldownSeconds: 0,
+      });
+    }
+
+    // All services must sit on the wrapped db — devices.listAll runs through
+    // DevicesService, so counting only AlertsService's own statements (as in
+    // P3.9) would hide the very query this test targets.
+    const { db, count } = countStatements(t.db);
+    const wrappedEvents = new EventsService(db, t.bus);
+    const wrapped = new AlertsService(
+      db,
+      wrappedEvents,
+      new MetricsService(db),
+      new DevicesService(db, wrappedEvents),
+      new StorageService(db),
+    );
+    const created = await wrapped.evaluateAll();
+    expect(created).toHaveLength(0);
+
+    // listAll() is keyset-paginated: one non-empty page + one empty tail
+    // probe = 2 SELECTs per call. Before P3.12: listRules(1) + 5×2 = 11.
+    // After: listRules(1) + 1×2 shared = 3.
+    expect(count()).toBeLessThan(4);
+  });
 });
