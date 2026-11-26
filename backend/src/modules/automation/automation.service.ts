@@ -3,7 +3,7 @@ import { nowIso } from '../../db/index.js';
 import type { EventBus, DomainEvent } from '../../bus/eventBus.js';
 import type { EventsService } from '../events/events.service.js';
 import { MetricsService } from '../monitoring/metrics.service.js';
-import { DevicesService } from '../devices/devices.service.js';
+import { DevicesService, type DeviceRecord } from '../devices/devices.service.js';
 import { StorageService } from '../storage/storage.service.js';
 import { AlertsService } from '../alerts/alerts.service.js';
 import { assertSafeUrl } from '../../security/ssrf.js';
@@ -289,6 +289,13 @@ export class AutomationService {
   private async runIntervalAutomations(): Promise<void> {
     const automations = (await this.cachedList()).filter((a) => a.enabled && a.trigger.type === 'interval');
     const now = Date.now();
+    // P3.13: with several device-condition interval automations, each one used
+    // to run listAll() (2+ SELECTs) per 15 s tick — share ONE inventory
+    // snapshot across the whole pass instead.
+    const needsDevices = automations.some(
+      (a) => (a.condition as Record<string, unknown> | undefined)?.type === 'device',
+    );
+    const devices = needsDevices ? await this.devices.listAll() : undefined;
     for (const automation of automations) {
       // P2.6: respect trigger.intervalSeconds — do not evaluate an interval
       // automation more often than its declared interval.
@@ -296,12 +303,16 @@ export class AutomationService {
       const last = this.intervalLastRun.get(automation.id);
       if (last !== undefined && now - last < intervalSeconds * 1000) continue;
       this.intervalLastRun.set(automation.id, now);
-      await this.evaluateAndRun(automation, {});
+      await this.evaluateAndRun(automation, {}, devices);
     }
   }
 
   /** Evaluate condition and, if met, run actions with all safety rails. */
-  private async evaluateAndRun(automation: AutomationRecord, ctx: { event?: DomainEvent }): Promise<void> {
+  private async evaluateAndRun(
+    automation: AutomationRecord,
+    ctx: { event?: DomainEvent },
+    devices?: DeviceRecord[],
+  ): Promise<void> {
     // Cooldown
     if (automation.lastRunAt && Date.now() - Date.parse(automation.lastRunAt) < automation.cooldownSeconds * 1000) {
       return;
@@ -317,7 +328,7 @@ export class AutomationService {
       return;
     }
 
-    const conditionMet = await this.evaluateCondition(automation, ctx);
+    const conditionMet = await this.evaluateCondition(automation, ctx, devices);
     if (!conditionMet) return;
 
     const result: AutomationRunRecord['result'] = [];
@@ -347,7 +358,11 @@ export class AutomationService {
   }
 
   /** Condition evaluator shared with alerts semantics. */
-  private async evaluateCondition(automation: AutomationRecord, ctx: { event?: DomainEvent }): Promise<boolean> {
+  private async evaluateCondition(
+    automation: AutomationRecord,
+    ctx: { event?: DomainEvent },
+    devices?: DeviceRecord[],
+  ): Promise<boolean> {
     const cond = automation.condition ?? {};
     const type = String(cond.type ?? 'event');
     switch (type) {
@@ -369,11 +384,12 @@ export class AutomationService {
         if (deviceId && !device) return false;
         // P3.10: evaluate ALL devices — `list({limit:500})` skipped devices
         // beyond the first 500, so a "any device offline" automation silently
-        // missed part of the inventory.
-        const devices = device ? [device] : await this.devices.listAll();
+        // missed part of the inventory. P3.13: the interval loop passes the
+        // shared per-pass snapshot; standalone calls fall back to listAll().
+        const all = device ? [device] : (devices ?? (await this.devices.listAll()));
         const want = String(cond.state ?? 'offline');
         const forSeconds = Number(cond.forSeconds ?? 0);
-        for (const d of devices) {
+        for (const d of all) {
           if (d.status !== want) {
             this.sustained.delete(`auto:${automation.id}:device:${d.id}`);
             continue;

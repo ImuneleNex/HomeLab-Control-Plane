@@ -659,4 +659,69 @@ describe('batched writes instead of N+1 (P3.1)', () => {
     // After: listRules(1) + 1×2 shared = 3.
     expect(count()).toBeLessThan(4);
   });
+
+  it('interval automations share one device inventory read across the pass (P3.13)', async () => {
+    const { AutomationService } = await import('../../src/modules/automation/automation.service.js');
+    const { MetricsService } = await import('../../src/modules/monitoring/metrics.service.js');
+    const { StorageService } = await import('../../src/modules/storage/storage.service.js');
+    const { DevicesService } = await import('../../src/modules/devices/devices.service.js');
+    const { EventsService } = await import('../../src/modules/events/events.service.js');
+    const { AlertsService } = await import('../../src/modules/alerts/alerts.service.js');
+
+    // Isolate: clear devices + automations seeded by earlier tests in this file.
+    await t.db.execute('DELETE FROM devices');
+    await t.db.execute('DELETE FROM automations');
+
+    const now = new Date().toISOString();
+    for (const i of [1, 2, 3, 4]) {
+      await t.db.execute(
+        `INSERT INTO devices
+           (name, ip, mac, hostname, vendor, device_type, os, status, source,
+            is_managed, is_monitored, model, type_source, type_confidence,
+            subnet, metadata, first_seen_at, last_seen_at, created_at, updated_at, created_by)
+         VALUES (?, ?, '', '', '', 'server', '', 'online', 'manual', 0, 0, '', 'manual', 1, '', '{}', ?, ?, ?, ?, NULL)`,
+        [`dev-${i}`, `10.94.0.${i}`, now, now, now, now],
+      );
+    }
+    // Three interval automations whose device condition never matches (devices
+    // are 'online', condition wants 'offline') — the pass still exercises the
+    // inventory read for each of them.
+    const base = new AutomationService(
+      t.db,
+      t.bus,
+      new EventsService(t.db, t.bus),
+      new MetricsService(t.db),
+      new DevicesService(t.db, new EventsService(t.db, t.bus)),
+      new StorageService(t.db),
+      new AlertsService(t.db, new EventsService(t.db, t.bus), new MetricsService(t.db), new DevicesService(t.db, new EventsService(t.db, t.bus)), new StorageService(t.db)),
+    );
+    for (let i = 0; i < 3; i++) {
+      await base.create({
+        name: `Interval no match ${i}`,
+        description: '',
+        trigger: { type: 'interval', intervalSeconds: 60 },
+        condition: { type: 'device', state: 'offline' },
+        actions: [{ type: 'create_alert', message: 'x', severity: 'warning' }],
+        enabled: true,
+      });
+    }
+
+    const { db, count } = countStatements(t.db);
+    const events = new EventsService(db, t.bus);
+    const wrapped = new AutomationService(
+      db,
+      t.bus,
+      events,
+      new MetricsService(db),
+      new DevicesService(db, events),
+      new StorageService(db),
+      new AlertsService(db, events, new MetricsService(db), new DevicesService(db, events), new StorageService(db)),
+    );
+    // Private engine loop — invoked directly; start() is not needed.
+    await (wrapped as unknown as { runIntervalAutomations(): Promise<void> }).runIntervalAutomations();
+
+    // Before P3.13: cachedList(1) + 3× (budget COUNT + listAll(2)) = 10.
+    // After: cachedList(1) + shared listAll(2) + 3× budget COUNT = 6.
+    expect(count()).toBeLessThan(8);
+  });
 });
