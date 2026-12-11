@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { api, clearTokens, getAccessToken, setTokens } from '../api/client';
+import { api, ApiError, clearTokens, getAccessToken, setTokens } from '../api/client';
 import type { User } from '../api/types';
 
 interface AuthState {
@@ -26,9 +26,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const { user } = await api.me();
       setUser(user);
-    } catch {
-      clearTokens();
-      setUser(null);
+    } catch (err) {
+      // Only a definitive 401 means the session is gone. A network blip or a
+      // 5xx from the backend must NOT wipe the stored tokens — that forced
+      // everyone to log in again after a momentary restart.
+      if (err instanceof ApiError && err.statusCode === 401) {
+        clearTokens();
+        setUser(null);
+      }
     } finally {
       setLoading(false);
     }

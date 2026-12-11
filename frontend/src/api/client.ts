@@ -50,16 +50,37 @@ let refreshing: Promise<string> | null = null;
 async function refreshAccessToken(): Promise<string> {
   const refresh = getRefreshToken();
   if (!refresh) throw new ApiError(401, 'UNAUTHORIZED', 'no refresh token');
-  const res = await fetch('/api/auth/refresh', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ refreshToken: refresh }),
-  });
-  if (!res.ok) {
-    clearTokens();
+  let res: Response;
+  try {
+    res = await fetch('/api/auth/refresh', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ refreshToken: refresh }),
+    });
+  } catch (err) {
+    // Network-level failure (offline, DNS, aborted): the refresh token is NOT
+    // invalid — keep the session so the next request retries once the backend
+    // is reachable again.
+    throw new ApiError(0, 'NETWORK_ERROR', err instanceof Error ? err.message : 'network error');
+  }
+  if (res.status === 401) {
+    // Definitive rejection. The token may have been rotated by ANOTHER tab in
+    // the meantime (rotation revokes the previous token) — in that case the
+    // fresh tokens are already in localStorage and clearing here would log
+    // every tab out. Only clear when the stored token is still the one we sent.
+    if (getRefreshToken() === refresh) clearTokens();
     throw new ApiError(401, 'UNAUTHORIZED', 'refresh failed');
   }
-  const body = (await res.json()) as AuthResult;
+  if (!res.ok) {
+    // 5xx / proxy error: transient — keep the session, surface the failure.
+    throw new ApiError(res.status, 'REFRESH_UNAVAILABLE', `refresh failed with HTTP ${res.status}`);
+  }
+  const body = (await res.json().catch(() => null)) as AuthResult | null;
+  if (!body?.accessToken || !body?.refreshToken) {
+    // Never store a half-shaped response: an "undefined" token would be
+    // truthy and sent on every subsequent request.
+    throw new ApiError(500, 'BAD_REFRESH_RESPONSE', 'unexpected refresh response');
+  }
   setTokens(body.accessToken, body.refreshToken);
   return body.accessToken;
 }
@@ -97,9 +118,25 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
       const fresh = await refreshing;
       headers['authorization'] = `Bearer ${fresh}`;
       res = await doFetch();
-    } catch {
-      clearTokens();
-      window.dispatchEvent(new Event('hcp:logout'));
+    } catch (err) {
+      if (err instanceof ApiError && err.statusCode === 401) {
+        // Definitive rejection. refreshAccessToken() already cleared the
+        // tokens when THIS tab's refresh token was the rejected one; if they
+        // are still present, another tab rotated the session — retry the
+        // original request once with the fresh access token instead of
+        // logging the user out.
+        const retryAccess = getAccessToken();
+        if (retryAccess) {
+          headers['authorization'] = `Bearer ${retryAccess}`;
+          res = await doFetch();
+        } else {
+          window.dispatchEvent(new Event('hcp:logout'));
+        }
+      } else {
+        // Transient failure (network/5xx): the session is intact — surface
+        // the error instead of forcing a logout.
+        throw err;
+      }
     }
   }
 
