@@ -45,14 +45,20 @@ export class MetricsService {
     return samples.length;
   }
 
-  /** Latest value per metric name for a host. */
+  /**
+   * Latest value per (metric, label set) for a host. Grouping includes the
+   * labels column: a bare `GROUP BY name` collapsed every series into one
+   * row, so multi-mount disk metrics and multi-sensor temperatures lost all
+   * but the most recent sample (the overview showed a single arbitrary disk,
+   * and label-scoped alert rules could never match).
+   */
   async latest(hostId: number, names?: string[]): Promise<StoredMetric[]> {
     if (names && names.length > 0) {
       const placeholders = names.map(() => '?').join(',');
       const rows = await this.db.query<Record<string, unknown>>(
         `SELECT m.id, m.host_id, m.name, m.value, m.unit, m.labels, m.collected_at
          FROM metrics m
-         JOIN (SELECT name, MAX(id) AS maxid FROM metrics WHERE host_id = ? AND name IN (${placeholders}) GROUP BY name) latest
+         JOIN (SELECT name, labels, MAX(id) AS maxid FROM metrics WHERE host_id = ? AND name IN (${placeholders}) GROUP BY name, labels) latest
            ON latest.maxid = m.id
          ORDER BY m.name`,
         [hostId, ...names],
@@ -62,7 +68,7 @@ export class MetricsService {
     const rows = await this.db.query<Record<string, unknown>>(
       `SELECT m.id, m.host_id, m.name, m.value, m.unit, m.labels, m.collected_at
        FROM metrics m
-       JOIN (SELECT name, MAX(id) AS maxid FROM metrics WHERE host_id = ? GROUP BY name) latest
+       JOIN (SELECT name, labels, MAX(id) AS maxid FROM metrics WHERE host_id = ? GROUP BY name, labels) latest
          ON latest.maxid = m.id
        ORDER BY m.name`,
       [hostId],
@@ -84,12 +90,14 @@ export class MetricsService {
 
   /** Latest metrics across all hosts (used by the dashboard overview). */
   async latestByHost(): Promise<Map<number, Map<string, StoredMetric>>> {
-    // P3.1: one query for every host (grouped MAX(id) per host+name) instead
-    // of a separate `latest()` round trip per managed host.
+    // P3.1: one query for every host (grouped MAX(id) per host+name+labels)
+    // instead of a separate `latest()` round trip per managed host. Grouping
+    // by labels keeps every series (each disk mount, each temperature sensor)
+    // — a (host_id, name)-only grouping collapsed them into one arbitrary row.
     const rows = await this.db.query<Record<string, unknown>>(
       `SELECT m.id, m.host_id, m.name, m.value, m.unit, m.labels, m.collected_at
        FROM metrics m
-       JOIN (SELECT host_id, name, MAX(id) AS maxid FROM metrics GROUP BY host_id, name) latest
+       JOIN (SELECT host_id, name, labels, MAX(id) AS maxid FROM metrics GROUP BY host_id, name, labels) latest
          ON latest.maxid = m.id
        ORDER BY m.host_id, m.name`,
     );
@@ -102,7 +110,10 @@ export class MetricsService {
         result.set(hostId, byName);
       }
       const m = mapMetric(r);
-      byName.set(m.name, m);
+      // Keyed by name + labels so multi-series metrics (disks, temps) all
+      // survive; buildOverview groups them by their mount/sensor label.
+      const key = `${m.name}${Object.keys(m.labels ?? {}).length ? `:${JSON.stringify(m.labels)}` : ''}`;
+      byName.set(key, m);
     }
     return result;
   }
