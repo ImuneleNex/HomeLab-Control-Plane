@@ -64,10 +64,19 @@ async function main(): Promise<void> {
     }
   }
 
-  // First collection immediately, then on the interval.
+  // First collection immediately, then on the interval. A slow cycle (huge
+  // SMART scans, unreachable server with retries) must not overlap with the
+  // next tick: the guard drops the tick instead of stacking collections,
+  // which used to pile up unboundedly and burst against the server's
+  // rate limit once it came back.
+  let ticking = false;
   await tick();
   setInterval(() => {
-    void tick();
+    if (ticking) return;
+    ticking = true;
+    void tick().finally(() => {
+      ticking = false;
+    });
   }, cfg.intervalMs);
 
   // Keep the process alive; handle SIGINT/SIGTERM gracefully.

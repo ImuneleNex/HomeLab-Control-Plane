@@ -5,6 +5,20 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
+/**
+ * Hard timeouts for the external collectors. `smartctl` is well known to hang
+ * on dying disks / USB-SAT bridges — without a timeout one stuck call would
+ * freeze collectMetrics() forever, and the agent would silently stop
+ * reporting while the process stays alive (the worst failure mode). A timed
+ * out call rejects and is handled by the existing per-collector catch blocks
+ * (empty filesystems / a warning for the affected disk).
+ */
+const EXEC_TIMEOUT_MS = {
+  df: 10_000,
+  smartScan: 15_000,
+  smartDevice: 30_000,
+} as const;
+
 export interface MetricSample {
   name: string;
   value: number;
@@ -119,7 +133,7 @@ function readTemps(): Array<{ sensor: string; celsius: number }> {
 async function readFilesystems(): Promise<FilesystemInfo[]> {
   if (process.platform === 'win32') return [];
   try {
-    const { stdout } = await execFileAsync('df', ['-B1', '-P']);
+    const { stdout } = await execFileAsync('df', ['-B1', '-P'], { timeout: EXEC_TIMEOUT_MS.df });
     const out: FilesystemInfo[] = [];
     for (const line of stdout.split('\n').slice(1)) {
       const parts = line.trim().split(/\s+/);
@@ -148,7 +162,7 @@ async function readFilesystems(): Promise<FilesystemInfo[]> {
 async function readDisks(smartctlEnabled: boolean, smartctlPath: string): Promise<{ disks: DiskInfo[]; warnings: string[] }> {
   if (!smartctlEnabled) return { disks: [], warnings: [] };
   try {
-    const { stdout } = await execFileAsync(smartctlPath, ['--scan']);
+    const { stdout } = await execFileAsync(smartctlPath, ['--scan'], { timeout: EXEC_TIMEOUT_MS.smartScan });
     const devices: string[] = [];
     for (const line of stdout.split('\n')) {
       const m = /^(\/dev\/\S+)\s/.exec(line.trim());
@@ -158,7 +172,9 @@ async function readDisks(smartctlEnabled: boolean, smartctlPath: string): Promis
     const warnings: string[] = [];
     for (const dev of devices.slice(0, 16)) {
       try {
-        const { stdout: json } = await execFileAsync(smartctlPath, ['--json', '--all', dev]);
+        const { stdout: json } = await execFileAsync(smartctlPath, ['--json', '--all', dev], {
+          timeout: EXEC_TIMEOUT_MS.smartDevice,
+        });
         const data = JSON.parse(json) as Record<string, unknown>;
         const smartOk = typeof data.smart_status === 'object' && data.smart_status !== null
           ? (data.smart_status as { passed?: unknown }).passed === true
