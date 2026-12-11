@@ -66,6 +66,16 @@ export class AutomationService {
   private intervalLastRun = new Map<number, number>();
   /** P3.11: cached enabled automations for the engine loops (see cachedList). */
   private automationsCache: AutomationRecord[] | null = null;
+  /**
+   * Engine-local last-run timestamps (automation id → epoch ms). The P3.11
+   * cache only refreshes on CRUD mutations, so `automation.lastRunAt` in a
+   * cached record goes stale after every run — the cooldown check used to
+   * read that stale value and stop working. persistRun updates this map, and
+   * the cooldown check takes the MAX of both sources.
+   */
+  private lastRunMs = new Map<number, number>();
+  /** Automations executing right now — prevents overlapping runs of one scenario. */
+  private inFlight = new Set<number>();
 
   constructor(
     private db: Db,
@@ -248,6 +258,8 @@ export class AutomationService {
     this.unsubscribe = null;
     if (this.interval) clearInterval(this.interval);
     this.interval = null;
+    this.lastRunMs.clear();
+    this.inFlight.clear();
   }
 
   /** Rebuild the event subscription based on current automations. */
@@ -313,48 +325,63 @@ export class AutomationService {
     ctx: { event?: DomainEvent },
     devices?: DeviceRecord[],
   ): Promise<void> {
-    // Cooldown
-    if (automation.lastRunAt && Date.now() - Date.parse(automation.lastRunAt) < automation.cooldownSeconds * 1000) {
-      return;
-    }
-    // Hourly budget
-    const hourAgo = new Date(Date.now() - 3600_000).toISOString();
-    const count = await this.db.queryOne<{ n: number }>(
-      'SELECT COUNT(*) AS n FROM automation_runs WHERE automation_id = ? AND triggered_at >= ?',
-      [automation.id, hourAgo],
-    );
-    if (Number(count?.n ?? 0) >= automation.maxExecutionsPerHour) {
-      await this.persistRun(automation, false, 'skipped', [], 'превышен лимит запусков за час');
+    // One run at a time per automation: an event storm must not start
+    // parallel executions of the same scenario (each would pass the cooldown
+    // check before the first one finishes).
+    if (this.inFlight.has(automation.id)) return;
+
+    // Cooldown — the engine-local timestamp wins over the (possibly stale)
+    // cached record: persistRun updates the DB but only this map refreshes
+    // synchronously with every run.
+    const dbLast = automation.lastRunAt ? Date.parse(automation.lastRunAt) : 0;
+    const lastRun = Math.max(this.lastRunMs.get(automation.id) ?? 0, Number.isNaN(dbLast) ? 0 : dbLast);
+    if (lastRun > 0 && Date.now() - lastRun < automation.cooldownSeconds * 1000) {
       return;
     }
 
-    const conditionMet = await this.evaluateCondition(automation, ctx, devices);
-    if (!conditionMet) return;
-
-    const result: AutomationRunRecord['result'] = [];
-    let status: AutomationRunRecord['status'] = 'completed';
-    let error = '';
-    for (const action of automation.actions) {
-      try {
-        const ok = await this.runAction(automation, action);
-        result.push({ action: String(action.type), ok, detail: ok ? undefined : 'action failed' });
-        if (!ok) status = 'failed';
-      } catch (err) {
-        result.push({ action: String(action.type), ok: false, detail: (err as Error).message });
-        status = 'failed';
-        error = (err as Error).message;
-        break;
+    this.inFlight.add(automation.id);
+    try {
+      // Hourly budget
+      const hourAgo = new Date(Date.now() - 3600_000).toISOString();
+      const count = await this.db.queryOne<{ n: number }>(
+        'SELECT COUNT(*) AS n FROM automation_runs WHERE automation_id = ? AND triggered_at >= ?',
+        [automation.id, hourAgo],
+      );
+      if (Number(count?.n ?? 0) >= automation.maxExecutionsPerHour) {
+        await this.persistRun(automation, false, 'skipped', [], 'превышен лимит запусков за час');
+        return;
       }
+
+      const conditionMet = await this.evaluateCondition(automation, ctx, devices);
+      if (!conditionMet) return;
+
+      const result: AutomationRunRecord['result'] = [];
+      let status: AutomationRunRecord['status'] = 'completed';
+      let error = '';
+      for (const action of automation.actions) {
+        try {
+          const ok = await this.runAction(automation, action);
+          result.push({ action: String(action.type), ok, detail: ok ? undefined : 'action failed' });
+          if (!ok) status = 'failed';
+        } catch (err) {
+          result.push({ action: String(action.type), ok: false, detail: (err as Error).message });
+          status = 'failed';
+          error = (err as Error).message;
+          break;
+        }
+      }
+      await this.persistRun(automation, true, status, result, error);
+      await this.events.emit({
+        type: 'automation.ran',
+        severity: status === 'completed' ? 'info' : 'warning',
+        sourceType: 'automation',
+        sourceId: automation.id,
+        message: `Сценарий «${automation.name}» выполнен (${status})`,
+        data: { result },
+      });
+    } finally {
+      this.inFlight.delete(automation.id);
     }
-    await this.persistRun(automation, true, status, result, error);
-    await this.events.emit({
-      type: 'automation.ran',
-      severity: status === 'completed' ? 'info' : 'warning',
-      sourceType: 'automation',
-      sourceId: automation.id,
-      message: `Сценарий «${automation.name}» выполнен (${status})`,
-      data: { result },
-    });
   }
 
   /** Condition evaluator shared with alerts semantics. */
@@ -541,6 +568,9 @@ export class AutomationService {
       now,
       automation.id,
     ]);
+    // Engine-local cooldown source (see lastRunMs above). Only real runs arm
+    // the cooldown — budget 'skipped' records must not suppress future runs.
+    if (conditionMet) this.lastRunMs.set(automation.id, Date.now());
   }
 }
 
