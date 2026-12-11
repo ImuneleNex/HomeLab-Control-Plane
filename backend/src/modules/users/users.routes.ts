@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { hashPassword } from '../../security/password.js';
 import { auditRequest, authUser } from '../../plugins/auth.js';
 import { isRole } from '../../security/rbac.js';
+import { invalidateUserSession } from '../../security/userSession.js';
 
 const createUserSchema = z.object({
   username: z.string().min(3).max(64).regex(/^[a-zA-Z0-9_.-]+$/),
@@ -114,6 +115,11 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
     values.push(new Date().toISOString());
     values.push(params.id);
     await app.db.execute(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, values);
+    // Drop the cached session so a role change / deactivation / password
+    // rotation takes effect on the target's NEXT request — the session cache
+    // (30 s TTL) would otherwise keep the old role or is_active flag alive
+    // (P1.3 promises deactivation is immediate).
+    invalidateUserSession(app.db, params.id);
     await auditRequest(app, request, 'users.update', 'user', params.id, body);
     return reply.send({ ok: true });
   });
@@ -126,6 +132,9 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
     }
     const rows = await app.db.execute('DELETE FROM users WHERE id = ?', [params.id]);
     if (rows.changes === 0) return reply.code(404).send({ error: 'user not found' });
+    // The deleted user's cached session must die with the row — otherwise
+    // their outstanding access tokens keep working until the 30 s cache TTL.
+    invalidateUserSession(app.db, params.id);
     await auditRequest(app, request, 'users.delete', 'user', params.id);
     return reply.send({ ok: true });
   });
