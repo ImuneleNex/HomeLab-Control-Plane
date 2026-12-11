@@ -99,7 +99,7 @@ export class ManagedHostService {
     return { ...host, agentToken: token };
   }
 
-  async update(id: number, patch: Partial<ManagedHostInput>): Promise<ManagedHostRecord | undefined> {
+  async update(id: number, patch: Partial<ManagedHostInput>): Promise<(ManagedHostRecord & { agentToken?: string }) | undefined> {
     const sets: string[] = [];
     const params: unknown[] = [];
     let newToken: string | undefined;
@@ -120,13 +120,19 @@ export class ManagedHostService {
     params.push(id);
     await this.db.execute(`UPDATE managed_hosts SET ${sets.join(', ')} WHERE id = ?`, params);
     const host = await this.get(id);
-    if (newToken && host) await this.events.emit({
-      type: 'monitoring.host.token_rotated',
-      severity: 'warning',
-      sourceType: 'managed_host',
-      sourceId: id,
-      message: `Токен агента для ${host.name} заменён`,
-    });
+    if (!host) return undefined;
+    if (newToken) {
+      await this.events.emit({
+        type: 'monitoring.host.token_rotated',
+        severity: 'warning',
+        sourceType: 'managed_host',
+        sourceId: id,
+        message: `Токен агента для ${host.name} заменён`,
+      });
+      // The raw token is returned ONCE (like at creation) so an operator who
+      // lost it can recover by rotating — the server only stores the hash.
+      return { ...host, agentToken: newToken };
+    }
     return host;
   }
 

@@ -112,6 +112,7 @@ export function MonitoringPage() {
       {showAdd && (
         <AddHostModal
           onClose={() => setShowAdd(false)}
+          onRefresh={() => void run().catch(() => {})}
           onSaved={() => {
             setShowAdd(false);
             void run().catch(() => {});
@@ -133,11 +134,28 @@ function HostDetail({
   onMetricChange: (m: string) => void;
   onChanged: () => void;
 }) {
+  const toast = useToast();
+  const [rotating, setRotating] = useState(false);
+  const [rotatedToken, setRotatedToken] = useState<string | null>(null);
   const { data: names } = useAsync(() => api.metricNames(host.host.id), [host.host.id]);
   const { data: series } = useAsync(
     () => api.metricRange(host.host.id, metric, new Date(Date.now() - 60 * 60_000).toISOString(), new Date().toISOString(), 500),
     [host.host.id, metric],
   );
+
+  async function rotateToken() {
+    setRotating(true);
+    try {
+      const res = await api.rotateToken(host.host.id);
+      setRotatedToken(res.agentToken ?? null);
+      toast.ok('Токен повёрнут — скопируйте новый');
+      onChanged();
+    } catch (err) {
+      toast.err(err instanceof Error ? err.message : 'Ошибка');
+    } finally {
+      setRotating(false);
+    }
+  }
 
   return (
     <div>
@@ -179,12 +197,30 @@ function HostDetail({
         )}
       </div>
 
+      {host.host.hostType === 'agent' && (
+        <div className="card" style={{ marginTop: 16 }}>
+          <div className="card-title">Токен агента</div>
+          <div className="small muted" style={{ marginBottom: 8 }}>
+            Сервер хранит только хеш токена: сырой токен показывается один раз (при создании или повороте).
+            Если токен утерян — поверните его и скопируйте новый.
+          </div>
+          <button className="btn ghost small" disabled={rotating} onClick={() => void rotateToken()}>
+            {rotating ? 'Поворачиваем…' : 'Повернуть токен'}
+          </button>
+          {rotatedToken && (
+            <pre className="mono" style={{ background: 'var(--bg)', padding: 12, borderRadius: 6, overflow: 'auto', marginTop: 8 }}>
+              {rotatedToken}
+            </pre>
+          )}
+        </div>
+      )}
+
       <button className="btn ghost small" style={{ marginTop: 8 }} onClick={onChanged}>Обновить</button>
     </div>
   );
 }
 
-function AddHostModal({ onClose, onSaved }: { onClose: () => void; onSaved: () => void }) {
+function AddHostModal({ onClose, onRefresh, onSaved }: { onClose: () => void; onRefresh: () => void; onSaved: () => void }) {
   const toast = useToast();
   const [name, setName] = useState('');
   const [address, setAddress] = useState('');
@@ -205,8 +241,17 @@ function AddHostModal({ onClose, onSaved }: { onClose: () => void; onSaved: () =
         scrapeIntervalMs: Number(intervalMs),
       });
       toast.ok('Хост добавлен');
-      setToken(res.host.agentToken ?? null);
-      onSaved();
+      if (res.host.agentToken) {
+        // The raw agent token is shown EXACTLY once (the backend never returns
+        // it again, and rotation does not re-issue it) — keep the modal open
+        // so the user can copy it, and refresh the host list in the
+        // background without closing.
+        setToken(res.host.agentToken);
+        onRefresh();
+      } else {
+        // node_exporter hosts have no token to show — close as before.
+        onSaved();
+      }
     } catch (err) {
       toast.err(err instanceof Error ? err.message : 'Ошибка');
     } finally {
@@ -235,6 +280,9 @@ function AddHostModal({ onClose, onSaved }: { onClose: () => void; onSaved: () =
           <pre className="mono" style={{ background: 'var(--bg)', padding: 12, borderRadius: 6, overflow: 'auto' }}>{token}</pre>
           <div className="small muted">
             AGENT_SERVER_URL=https://{window.location.host} AGENT_TOKEN=… node agent/dist/index.js
+          </div>
+          <div className="small" style={{ marginTop: 8, color: 'var(--red)' }}>
+            Скопируйте токен: он больше не будет показан — при потере выполните поворот токена хоста.
           </div>
         </div>
       ) : (

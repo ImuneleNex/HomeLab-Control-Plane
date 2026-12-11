@@ -76,9 +76,11 @@ export async function monitoringRoutes(app: FastifyInstance): Promise<void> {
     const host = await hosts.update(params.id, { rotateToken: true });
     if (!host) return reply.code(404).send({ error: 'host not found' });
     invalidateOverview();
-    // Token hash rotated; the raw token can only be shown at creation — signal rotation.
+    // The raw token is returned exactly once (like at creation): the server
+    // stores only the hash, so rotation is also the recovery path for a lost
+    // token. Admin-only route — same trust level as host creation.
     await auditRequest(app, request, 'monitoring.host.rotate_token', 'managed_host', host.id);
-    return reply.send({ ok: true, message: 'token rotated (agent must be reconfigured)' });
+    return reply.send({ ok: true, agentToken: host.agentToken, message: 'token rotated (agent must be reconfigured)' });
   });
 
   app.post('/api/monitoring/collect', { preHandler: app.requirePerm('monitoring:manage') }, async (request, reply) => {

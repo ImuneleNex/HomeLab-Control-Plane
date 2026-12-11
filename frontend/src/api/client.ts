@@ -250,7 +250,7 @@ export const api = {
   updateMonitoringHost: (id: number, h: Partial<ManagedHost>) =>
     request<{ host: ManagedHost }>(`/api/monitoring/hosts/${id}`, { method: 'PUT', body: h }),
   deleteMonitoringHost: (id: number) => request<{ ok: boolean }>(`/api/monitoring/hosts/${id}`, { method: 'DELETE' }),
-  rotateToken: (id: number) => request<{ ok: boolean }>(`/api/monitoring/hosts/${id}/rotate-token`, { method: 'POST' }),
+  rotateToken: (id: number) => request<{ ok: boolean; agentToken?: string }>(`/api/monitoring/hosts/${id}/rotate-token`, { method: 'POST' }),
   collectNow: () => request<{ ok: boolean; scraped: number }>('/api/monitoring/collect', { method: 'POST' }),
   overview: () => request<{ hosts: HostOverview[] }>('/api/monitoring/overview'),
   metricLatest: (hostId: number, names?: string[]) =>
