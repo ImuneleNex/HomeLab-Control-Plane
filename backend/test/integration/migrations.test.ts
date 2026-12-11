@@ -184,7 +184,8 @@ describe('database migrations', () => {
 
   it(`deduplicates legacy duplicate device IPs when 006 applies (${driver})`, async () => {
     const legacy = await freshDb();
-    await runMigrations(legacy, driver); // 1..7
+    await runMigrations(legacy, driver); // 1..8
+    await rollbackLast(legacy, driver); // 008
     await rollbackLast(legacy, driver); // 007
     await rollbackLast(legacy, driver); // 006 → 005-era schema (no UNIQUE ip yet)
     const now = new Date().toISOString();
@@ -231,7 +232,34 @@ describe('database migrations', () => {
       { version: 5, name: 'alert_ack' },
       { version: 6, name: 'fk_unique' },
       { version: 7, name: 'indexes' },
+      { version: 8, name: 'alerts_source_text' },
     ]);
+  });
+
+  it(`widens alerts.source_id to TEXT for polymorphic sources (008) (${driver})`, async () => {
+    const type =
+      driver === 'sqlite'
+        ? (await db.query<{ type: string }>('PRAGMA table_info(alerts)')).find((r) => r.name === 'source_id')?.type
+        : (
+            await db.query<{ data_type: string }>(
+              `SELECT data_type FROM information_schema.columns WHERE table_name = 'alerts' AND column_name = 'source_id'`,
+            )
+          )[0]?.data_type;
+    expect(String(type).toLowerCase()).toBe('text');
+    // A docker-style hex source id must survive a round trip.
+    const hex = 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdefabcdefabcdefabcd';
+    const now = new Date().toISOString();
+    await db.execute(
+      `INSERT INTO alerts (source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, created_at, updated_at)
+       VALUES ('docker_container', ?, 'test', 'warning', 'open', ?, ?, ?, ?)`,
+      [hex, now, now, now, now],
+    );
+    const row = await db.queryOne<{ source_id: string }>(
+      'SELECT source_id FROM alerts WHERE source_type = ? ORDER BY id DESC LIMIT 1',
+      ['docker_container'],
+    );
+    expect(row?.source_id).toBe(hex);
+    await db.execute('DELETE FROM alerts WHERE source_type = ?', ['docker_container']);
   });
 });
 
@@ -239,6 +267,7 @@ describe('migration rollback (down scripts)', () => {
   it(`reverses the topology fixes schema on rollback (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 008
     await rollbackLast(db, driver); // 007
     await rollbackLast(db, driver); // 006
     await rollbackLast(db, driver); // 005
@@ -277,6 +306,7 @@ describe('migration rollback (down scripts)', () => {
   it(`reverses the topology upgrade schema on a second rollback (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 008
     await rollbackLast(db, driver); // 007
     await rollbackLast(db, driver); // 006
     await rollbackLast(db, driver); // 005
@@ -314,6 +344,7 @@ describe('migration rollback (down scripts)', () => {
   it(`re-applies rolled back migrations cleanly (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 008
     await rollbackLast(db, driver); // 007
     await rollbackLast(db, driver); // 006
     await rollbackLast(db, driver); // 005
@@ -322,7 +353,7 @@ describe('migration rollback (down scripts)', () => {
     await rollbackLast(db, driver); // 002
 
     const applied = await runMigrations(db, driver);
-    expect(applied).toEqual(['2_topology_upgrade', '3_topology_fixes', '4_security', '5_alert_ack', '6_fk_unique', '7_indexes']);
+    expect(applied).toEqual(['2_topology_upgrade', '3_topology_fixes', '4_security', '5_alert_ack', '6_fk_unique', '7_indexes', '8_alerts_source_text']);
 
     const nodeCols = await columnNames(db, 'topology_nodes');
     expect(nodeCols).toContain('hidden');
@@ -337,6 +368,7 @@ describe('migration rollback (down scripts)', () => {
   it(`rolls back the full schema to an empty database (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 008
     await rollbackLast(db, driver); // 007
     await rollbackLast(db, driver); // 006
     await rollbackLast(db, driver); // 005

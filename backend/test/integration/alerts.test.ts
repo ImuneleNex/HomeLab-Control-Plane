@@ -235,6 +235,8 @@ describe('alerts upsert — null-safe source_id (Postgres regression)', () => {
     const now = new Date().toISOString();
 
     // Seed two resolved alerts: one with NULL source_id, one with a value.
+    // Since migration 008 source_id is TEXT (polymorphic: numeric ids and
+    // docker hex ids), so values are bound as strings.
     await t.db.execute(
       `INSERT INTO alerts (rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, created_at, updated_at)
        VALUES (?, 'managed_host', NULL, 'null-src', 'warning', 'resolved', ?, ?, ?, ?)`,
@@ -242,8 +244,8 @@ describe('alerts upsert — null-safe source_id (Postgres regression)', () => {
     );
     await t.db.execute(
       `INSERT INTO alerts (rule_id, source_type, source_id, message, severity, status, first_occurred_at, last_occurred_at, created_at, updated_at)
-       VALUES (?, 'managed_host', 42, 'num-src', 'warning', 'resolved', ?, ?, ?, ?)`,
-      [rule.id, now, now, now, now],
+       VALUES (?, 'managed_host', ?, 'num-src', 'warning', 'resolved', ?, ?, ?, ?)`,
+      [rule.id, '42', now, now, now, now],
     );
 
     // NULL branch — the same cooldown predicate the service builds.
@@ -257,7 +259,7 @@ describe('alerts upsert — null-safe source_id (Postgres regression)', () => {
 
     // Non-NULL branch.
     const numParams: unknown[] = [rule.id, 'managed_host'];
-    const numPred = nullSafeEq(t.driver, 'source_id', 42, numParams);
+    const numPred = nullSafeEq(t.driver, 'source_id', '42', numParams);
     const numRows = await t.db.query<{ id: number }>(
       `SELECT id FROM alerts WHERE rule_id = ? AND source_type = ? AND ${numPred} AND status = ? ORDER BY id DESC LIMIT 1`,
       [...numParams, 'resolved'],

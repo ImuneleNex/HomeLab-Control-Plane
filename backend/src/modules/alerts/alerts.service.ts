@@ -28,7 +28,11 @@ export interface AlertRecord {
   id: number;
   ruleId: number | null;
   sourceType: string;
-  sourceId: number | null;
+  /**
+   * Polymorphic source id: numeric for device/managed_host/automation
+   * sources, a string for docker container ids (hex — never numeric).
+   */
+  sourceId: number | string | null;
   message: string;
   severity: AlertSeverity;
   status: AlertStatus;
@@ -79,6 +83,18 @@ type ConditionResult = Array<{
 }>;
 
 /**
+ * Minimal Docker client surface used by docker alert rules (P2: the real
+ * dockerode `Docker` satisfies it structurally). Injectable for tests.
+ */
+export interface DockerClientLike {
+  listContainers(options: { all: boolean }): Promise<Array<Record<string, unknown>>>;
+}
+
+export interface DockerClientsLike {
+  clientFor(hostId: number): Promise<DockerClientLike>;
+}
+
+/**
  * Alerting: rules, alert lifecycle, notification channels and the
  * periodic condition evaluator.
  */
@@ -91,6 +107,11 @@ export class AlertsService {
     private metrics: MetricsService,
     private devices: DevicesService,
     private storage: StorageService,
+    /**
+     * Optional Docker client factory (test seam — same pattern as the
+     * scanner's injectable SnmpProbe). Defaults to the real DockerHostService.
+     */
+    private dockerClients: DockerClientsLike | null = null,
   ) {}
 
   // ---------- Rules ----------
@@ -483,10 +504,14 @@ export class AlertsService {
     const results: ConditionResult = [];
     const hostId = Number(cond.hostId);
     if (!hostId) return results;
-    const { DockerHostService } = await import('../docker/docker.service.js');
-    const dockerHosts = new DockerHostService(this.db, this.events);
+    let docker: DockerClientLike;
     try {
-      const docker = await dockerHosts.clientFor(hostId);
+      if (this.dockerClients) {
+        docker = await this.dockerClients.clientFor(hostId);
+      } else {
+        const { DockerHostService } = await import('../docker/docker.service.js');
+        docker = (await new DockerHostService(this.db, this.events).clientFor(hostId)) as unknown as DockerClientLike;
+      }
       const containers = await docker.listContainers({ all: true });
       const namePattern = cond.namePattern ? new RegExp(String(cond.namePattern)) : null;
       const want = String(cond.state ?? 'exited');
@@ -530,11 +555,15 @@ export class AlertsService {
     openByKey: Map<string, { id: number; last_occurred_at: string }>,
     resolvedByKey: Map<string, { id: number; last_occurred_at: string }>,
   ): Promise<AlertRecord | undefined> {
-    const sourceId = res.sourceId === null ? null : Number(res.sourceId);
+    // source_id is polymorphic (TEXT since migration 008): numeric ids for
+    // device/host sources, hex strings for docker containers. Never coerce
+    // with Number() — a hex container id would become NaN and silently break
+    // per-container dedupe (duplicate alerts + notifications every cycle).
+    const sourceId = res.sourceId === null ? null : String(res.sourceId);
     const now = nowIso();
     // P3.9: existence and cooldown come from the per-rule bulk maps instead of
     // one SELECT per result; the key matches loadAlertsByKey's `type:value`.
-    const key = `${res.sourceType}:${sourceId === null ? 'null' : String(sourceId)}`;
+    const key = `${res.sourceType}:${sourceId === null ? 'null' : sourceId}`;
     const existing = openByKey.get(key);
     if (existing) {
       // P2.5: throttle last_occurred_at updates — repeated evaluations within
@@ -760,12 +789,22 @@ function mapRule(row: Record<string, unknown>): AlertRule {
   };
 }
 
+/**
+ * Restore the polymorphic source id: numeric-looking values become numbers
+ * (device/host ids stayed numeric through migration 008), anything else
+ * (docker container hex ids) stays a string.
+ */
+function mapSourceId(v: unknown): number | string {
+  const s = String(v);
+  return /^\d+$/.test(s) ? Number(s) : s;
+}
+
 function mapAlert(row: Record<string, unknown>): AlertRecord {
   return {
     id: Number(row.id),
     ruleId: row.rule_id === null ? null : Number(row.rule_id),
     sourceType: String(row.source_type ?? ''),
-    sourceId: row.source_id === null ? null : Number(row.source_id),
+    sourceId: row.source_id === null || row.source_id === undefined ? null : mapSourceId(row.source_id),
     message: String(row.message ?? ''),
     severity: (row.severity as AlertSeverity) ?? 'warning',
     status: (row.status as AlertStatus) ?? 'open',
