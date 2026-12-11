@@ -56,6 +56,55 @@ class InMemoryBus implements EventBus {
   }
 }
 
+/**
+ * Redis pub/sub echoes every publish back to ALL subscribers of the channel,
+ * including the subscriber of the instance that published it. Without a
+ * filter, local listeners (WS hub, automation engine, alert evaluator) saw
+ * every event TWICE: once directly from `publish()` and once via the Redis
+ * round trip. `SelfDeliveryFilter` remembers the ids this instance published
+ * and drops the matching echoes; other instances (which never published the
+ * id) still receive it.
+ */
+export class SelfDeliveryFilter {
+  private seen = new Map<string, number>(); // id → publishedAt (ms)
+  constructor(
+    private readonly ttlMs = 60_000,
+    private readonly maxEntries = 5_000,
+  ) {}
+
+  /** Record an id published by THIS instance. */
+  mark(id: string): void {
+    this.seen.set(id, Date.now());
+    // Map iterates in insertion order — drop the oldest entries beyond the cap.
+    if (this.seen.size > this.maxEntries) {
+      for (const key of this.seen.keys()) {
+        if (this.seen.size <= this.maxEntries) break;
+        this.seen.delete(key);
+      }
+    }
+  }
+
+  /** True when `id` was published locally (an echo to drop). */
+  isEcho(id: unknown): boolean {
+    if (typeof id !== 'string' || !id) return false;
+    const at = this.seen.get(id);
+    if (at === undefined) return false;
+    if (Date.now() - at > this.ttlMs) {
+      this.seen.delete(id);
+      return false;
+    }
+    return true;
+  }
+
+  get size(): number {
+    return this.seen.size;
+  }
+
+  clear(): void {
+    this.seen.clear();
+  }
+}
+
 /** Redis-backed bus (multi-instance). Lazy so the `redis` dep is only needed when REDIS_URL is set. */
 class RedisBus implements EventBus {
   private pub: import('redis').RedisClientType | null = null;
@@ -63,6 +112,7 @@ class RedisBus implements EventBus {
   private local = new InMemoryBus();
   private channel = 'homelab:events';
   private listeners = 0;
+  private selfDelivery = new SelfDeliveryFilter();
 
   async init(url: string): Promise<void> {
     const redis = await import('redis');
@@ -71,7 +121,11 @@ class RedisBus implements EventBus {
     await Promise.all([this.pub.connect(), this.sub.connect()]);
     await this.sub.subscribe(this.channel, (message) => {
       try {
-        this.local.publish(JSON.parse(message));
+        const parsed = JSON.parse(message);
+        // Drop our own events echoed back by Redis (they were already
+        // delivered locally in publish()).
+        if (this.selfDelivery.isEcho(parsed?.id)) return;
+        this.local.publish(parsed);
       } catch {
         /* ignore malformed */
       }
@@ -89,6 +143,8 @@ class RedisBus implements EventBus {
       id: event.id ?? randomUUID(),
       createdAt: event.createdAt ?? new Date().toISOString(),
     };
+    // Remember the id BEFORE publishing so the Redis echo is recognisable.
+    this.selfDelivery.mark(full.id!);
     this.local.publish(full);
     this.pub?.publish(this.channel, JSON.stringify(full)).catch(() => undefined);
   }
