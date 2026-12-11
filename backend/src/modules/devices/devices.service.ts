@@ -119,12 +119,21 @@ export class DevicesService {
       addCaseCol('mac', `CASE WHEN ? = '' THEN mac ELSE ? END`, (e) => [e.d.mac, e.d.mac]);
       addCaseCol('hostname', `CASE WHEN ? = '' THEN hostname ELSE ? END`, (e) => [e.d.hostname, e.d.hostname]);
       addCaseCol('vendor', `CASE WHEN ? = '' THEN vendor ELSE ? END`, (e) => [e.d.vendor, e.d.vendor]);
-      addCaseCol('device_type', '?', (e) => [e.d.deviceType]);
-      addCaseCol('os', '?', (e) => [e.d.os]);
+      // Manual type lock: a device_type set from the Devices tab (type_source=
+      // 'manual') must survive discovery scans — the provenance model in
+      // update()/updateNode() promises classification can't revert it. Without
+      // this guard a signal-less scan reclassified the device to 'unknown'.
+      addCaseCol('device_type', `CASE WHEN type_source = 'manual' THEN device_type ELSE ? END`, (e) => [e.d.deviceType]);
+      // An empty discovered OS keeps the stored value (same pattern as
+      // mac/hostname/vendor): a scan without OS signals must not wipe a
+      // manually set OS.
+      addCaseCol('os', `CASE WHEN ? = '' THEN os ELSE ? END`, (e) => [e.d.os, e.d.os]);
       addCaseCol('status', '?', (e) => [e.d.status]);
       addCaseCol('model', `CASE WHEN ? = '' THEN model ELSE ? END`, (e) => [e.d.model ?? '', e.d.model ?? '']);
-      addCaseCol('type_source', `CASE WHEN ? = 'unknown' THEN type_source ELSE ? END`, (e) => [e.d.typeSource ?? 'unknown', e.d.typeSource ?? 'unknown']);
-      addCaseCol('type_confidence', `CASE WHEN ? = 0 THEN type_confidence ELSE ? END`, (e) => [e.d.typeConfidence ?? 0, e.d.typeConfidence ?? 0]);
+      // Manual provenance (and its confidence 1) is never overwritten by
+      // discovery signals — it pairs with the device_type lock above.
+      addCaseCol('type_source', `CASE WHEN ? = 'unknown' OR type_source = 'manual' THEN type_source ELSE ? END`, (e) => [e.d.typeSource ?? 'unknown', e.d.typeSource ?? 'unknown']);
+      addCaseCol('type_confidence', `CASE WHEN ? = 0 OR type_source = 'manual' THEN type_confidence ELSE ? END`, (e) => [e.d.typeConfidence ?? 0, e.d.typeConfidence ?? 0]);
       addCaseCol('metadata', '?', (e) => [JSON.stringify(e.d.metadata)]);
       addCaseCol('subnet', '?', (e) => [e.subnet]);
       sets.push('last_seen_at = ?');
