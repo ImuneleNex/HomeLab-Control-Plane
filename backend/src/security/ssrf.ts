@@ -16,28 +16,95 @@ import { isIP } from 'node:net';
 
 export function isBlockedTarget(host: string): { blocked: boolean; reason?: string } {
   if (!host) return { blocked: true, reason: 'empty host' };
-  const lower = host.toLowerCase();
+  const lower = host.toLowerCase().trim();
 
   // Hostname checks: reject obvious metadata / localhost names
   if (/^(metadata\.google\.internal|.*\.169\.254\.169\.254.*)$/.test(lower)) {
     return { blocked: true, reason: 'cloud metadata endpoint' };
   }
-  if (lower === 'localhost' || lower === '::1') {
+  // A trailing dot is the same name ('localhost.' resolves like 'localhost').
+  if (lower.replace(/\.$/, '') === 'localhost') {
     return { blocked: true, reason: 'loopback host' };
   }
 
-  // IPv6 literal (bracketed or bare)
-  if (lower.includes(':') && !lower.includes('.')) {
-    const ipv6 = lower.replace(/^\[|\]$/g, '').split('%')[0]!;
-    const family = isIP(ipv6);
-    if (family !== 6) return { blocked: false };
-    return checkIp(ipv6);
+  // Strip IPv6 brackets and any zone id (::1%eth0).
+  let candidate = lower.replace(/^\[|\]$/g, '');
+  const zone = candidate.indexOf('%');
+  if (zone >= 0) candidate = candidate.slice(0, zone);
+
+  if (candidate.includes(':')) {
+    if (isIP(candidate) === 6) {
+      // IPv4-mapped/compatible (::ffff:127.0.0.1, ::ffff:7f00:1 — WHATWG URL
+      // normalizes the dotted form to hex): evaluate the EMBEDDED v4 literal
+      // instead of letting the v6 wrapper slip past the v4 checks below.
+      const mapped = /^::(?:ffff:|0:ffff:)(.+)$/.exec(candidate);
+      if (mapped) {
+        const inner = mapped[1]!;
+        // Hex groups (::ffff:7f00:1) — checkIp decodes them; a dotted or
+        // inet_aton-spelled v4 goes through the literal parser.
+        if (inner.includes(':')) return checkIp(`::ffff:${inner}`);
+        return checkLiteral(inner);
+      }
+      return checkIp(candidate);
+    }
+    // Not a valid IPv6 — tolerate a raw 'host:port' tail (older callers pass
+    // '10.0.0.5:2375'); evaluate the part before the first colon.
+    candidate = candidate.split(':')[0]!;
   }
-  // Extract an IP literal if the host is an IP:port or bare IP
-  const ipPart = lower.split(':')[0]!;
-  const family = isIP(ipPart);
-  if (family === 0) return { blocked: false }; // hostname — resolved later
-  return checkIp(ipPart);
+  return checkLiteral(candidate);
+}
+
+/**
+ * Evaluate an IPv4 literal in any spelling getaddrinfo/inet_aton accepts:
+ * dotted-quad (a.b.c.d), short forms (a.b.c, a.b, a) and per-part decimal /
+ * octal (leading 0) / hex (0x) components. `2130706433`, `0x7f.0.0.1`,
+ * `127.1` and `0177.0.0.1` all resolve to 127.0.0.1 and must be treated as
+ * loopback — plain string comparisons used to wave them through.
+ * Plain hostnames are not literals here: they are allowed (DNS-level checks
+ * happen where the connection is made).
+ */
+function checkLiteral(literal: string): { blocked: boolean; reason?: string } {
+  if (!literal) return { blocked: false };
+  if (isIP(literal) === 4) return checkIp(literal);
+  const asInt = parseLegacyIpv4(literal);
+  if (asInt !== null) return checkIp(intToDotted(asInt));
+  return { blocked: false }; // plain hostname
+}
+
+/**
+ * inet_aton parser: 1–4 dot-separated parts, each decimal / octal (leading
+ * 0) / hex (0x). Every part except the last must fit in 8 bits; the last
+ * part carries the remaining (32 − 8·(n−1)) host bits. Returns the unsigned
+ * 32-bit value or null when the input is not such a literal.
+ */
+function parseLegacyIpv4(input: string): number | null {
+  const parts = input.split('.');
+  if (parts.length === 0 || parts.length > 4) return null;
+  let value = 0;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const n = parsePart(parts[i]!);
+    if (n === null || n > 255) return null;
+    value = value * 256 + n;
+  }
+  const last = parsePart(parts[parts.length - 1]!);
+  if (last === null) return null;
+  const remainingBits = 32 - 8 * (parts.length - 1);
+  if (last > 2 ** remainingBits - 1) return null;
+  // value holds the high (8·(n−1)) bits; shift the low bits into place.
+  // (For a single part value is 0, so the shift is a no-op by definition.)
+  return ((value << remainingBits) | last) >>> 0;
+}
+
+function parsePart(part: string): number | null {
+  if (!part) return null;
+  if (/^0x[0-9a-f]+$/i.test(part)) return parseInt(part.slice(2), 16);
+  if (/^0[0-7]+$/.test(part)) return parseInt(part.slice(1), 8);
+  if (/^[0-9]+$/.test(part)) return parseInt(part, 10);
+  return null;
+}
+
+function intToDotted(n: number): string {
+  return `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
 }
 
 function checkIp(ip: string): { blocked: boolean; reason?: string } {
@@ -50,10 +117,20 @@ function checkIp(ip: string): { blocked: boolean; reason?: string } {
     if (a >= 224 && a <= 239) return { blocked: true, reason: 'multicast' };
     return { blocked: false };
   }
-  // IPv6: block loopback and link-local
+  // IPv6
   const lower = ip.toLowerCase();
+  // IPv4-mapped HEX form (::ffff:7f00:1) — decode the low 32 bits and re-check.
+  const mappedHex = /^::(?:ffff:|0:ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(lower);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1]!, 16);
+    const lo = parseInt(mappedHex[2]!, 16);
+    return checkIp(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+  }
   if (lower === '::' || lower.startsWith('fe80:') || lower === '::1') {
     return { blocked: true, reason: 'loopback/link-local IPv6' };
+  }
+  if (lower.startsWith('ff')) {
+    return { blocked: true, reason: 'IPv6 multicast' };
   }
   return { blocked: false };
 }

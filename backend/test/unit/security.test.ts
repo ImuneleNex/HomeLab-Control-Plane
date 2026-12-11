@@ -51,6 +51,49 @@ describe('SSRF guard', () => {
     expect(assertSafeUrl('ftp://example.com').ok).toBe(false);
     expect(assertSafeUrl('not-a-url').ok).toBe(false);
   });
+
+  // Regression: getaddrinfo/inet_aton accepts decimal, short, octal and hex
+  // spellings of IPv4 (2130706433 = 127.0.0.1) — plain string comparisons
+  // used to wave them through as "hostnames".
+  it('blocks inet_aton-style loopback and metadata spellings', () => {
+    expect(isBlockedTarget('2130706433').blocked).toBe(true); // 127.0.0.1
+    expect(isBlockedTarget('0x7f000001').blocked).toBe(true); // 127.0.0.1
+    expect(isBlockedTarget('0x7f.0.0.1').blocked).toBe(true); // 127.0.0.1
+    expect(isBlockedTarget('127.1').blocked).toBe(true); // 127.0.0.1
+    expect(isBlockedTarget('0177.0.0.1').blocked).toBe(true); // 127.0.0.1 (octal)
+    expect(isBlockedTarget('2852039166').blocked).toBe(true); // 169.254.169.254
+    expect(isBlockedTarget('169.254.169.254.nip.io').blocked).toBe(false); // ordinary hostname
+  });
+
+  it('blocks IPv4-mapped IPv6 loopback and metadata', () => {
+    expect(isBlockedTarget('::ffff:127.0.0.1').blocked).toBe(true);
+    expect(isBlockedTarget('[::ffff:127.0.0.1]').blocked).toBe(true);
+    expect(isBlockedTarget('::ffff:169.254.169.254').blocked).toBe(true);
+    expect(isBlockedTarget('::ffff:7f00:1').blocked).toBe(true); // hex-mapped loopback
+    expect(isBlockedTarget('::ffff:a9fe:a9fe').blocked).toBe(true); // hex-mapped metadata
+  });
+
+  it('blocks localhost name variants and IPv6 multicast', () => {
+    expect(isBlockedTarget('localhost.').blocked).toBe(true);
+    expect(isBlockedTarget('LOCALHOST').blocked).toBe(true);
+    expect(isBlockedTarget('ff02::1').blocked).toBe(true);
+  });
+
+  it('still allows ordinary hosts and mapped private ranges', () => {
+    expect(isBlockedTarget('example.com').blocked).toBe(false);
+    expect(isBlockedTarget('10.0.0.1').blocked).toBe(false);
+    expect(isBlockedTarget('::ffff:10.0.0.1').blocked).toBe(false); // mapped private = homelab feature
+    expect(isBlockedTarget('2001:db8::1').blocked).toBe(false);
+    expect(isBlockedTarget('1.2.3.4.5').blocked).toBe(false); // not an inet_aton literal (5 parts)
+  });
+
+  it('blocks literal bypasses in URLs', () => {
+    expect(assertSafeUrl('http://2130706433/').ok).toBe(false);
+    expect(assertSafeUrl('http://127.1:8080/x').ok).toBe(false);
+    expect(assertSafeUrl('http://[::ffff:127.0.0.1]/').ok).toBe(false);
+    expect(assertSafeUrl('http://0177.0.0.1/metrics').ok).toBe(false);
+    expect(assertSafeUrl('http://10.0.0.5:9100/metrics').ok).toBe(true);
+  });
 });
 
 describe('RBAC', () => {
