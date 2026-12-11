@@ -38,6 +38,11 @@ export function hierarchicalLayout(nodes: Node[], edges: Edge[]): LayoutResult {
   const remaining = new Map(indegree);
   while (queue.length > 0) {
     const id = queue.shift()!;
+    // A node without a layer entry is a root (indegree 0) or an unvisited
+    // orphan: pin it at level 0 immediately. Roots are never anyone's child,
+    // so without this they would never enter `layer` and the fallback below
+    // would re-push the same root forever (infinite loop on any DAG).
+    if (!layer.has(id)) layer.set(id, 0);
     const l = layer.get(id) ?? 0;
     for (const child of children.get(id) ?? []) {
       const cl = l + 1;
