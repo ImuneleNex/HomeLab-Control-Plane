@@ -63,6 +63,20 @@ export class DockerHostService {
     };
   }
 
+  /**
+   * Secret-free single-host fetch. TLS material is write-only by design
+   * (`list()` never returns it); every route response must go through this
+   * shape too — returning `get()` from create/update leaked the decrypted
+   * tlsKey/tlsCa/tlsCert to the client.
+   */
+  async getPublic(id: number): Promise<DockerHostRecord | undefined> {
+    const row = await this.db.queryOne<Record<string, unknown>>(
+      'SELECT id, name, description, host, port, protocol, tls_reject_unauthorized, enabled, created_at, updated_at FROM docker_hosts WHERE id = ?',
+      [id],
+    );
+    return row ? mapHost(row) : undefined;
+  }
+
   async create(input: DockerHostInput, byUserId?: number): Promise<DockerHostRecord> {
     validateHostInput(input);
     const now = nowIso();
@@ -95,7 +109,8 @@ export class DockerHostService {
       sourceId: id,
       message: `Добавлен Docker-хост ${input.name}`,
     });
-    return (await this.get(id))!;
+    // Secret-free record: TLS material is write-only (see getPublic).
+    return (await this.getPublic(id))!;
   }
 
   async update(id: number, patch: Partial<DockerHostInput>): Promise<DockerHostRecord | undefined> {
@@ -125,7 +140,8 @@ export class DockerHostService {
         id,
       ],
     );
-    return (await this.get(id))!;
+    // Secret-free record: TLS material is write-only (see getPublic).
+    return (await this.getPublic(id))!;
   }
 
   async remove(id: number): Promise<boolean> {
