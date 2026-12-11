@@ -7,7 +7,7 @@ import { classifyDevice } from '../../discovery/classify.js';
 import { inferOs } from '../../discovery/inference.js';
 import type { DiscoveredDevice, DeviceStatus, DeviceType } from '../../discovery/types.js';
 import { PingProbe } from '../../discovery/ping.js';
-import { SystemExecutor } from '../../discovery/executor.js';
+import { SystemExecutor, type Executor } from '../../discovery/executor.js';
 import { reverseLookup } from '../../discovery/dns.js';
 import { deriveSubnet } from '../topology/topology.service.js';
 import { logger } from '../../logger.js';
@@ -69,9 +69,20 @@ export interface DeviceUpdateInput {
 const OFFLINE_AFTER_MS = 5 * 60 * 1000;
 
 export class DevicesService {
+  /**
+   * Last successful probe time per device (epoch ms), engine-local. The
+   * offline grace period is measured from the last SUCCESSFUL ping, not from
+   * the last status transition: `last_seen_at` in the DB is only written on
+   * transitions (and by discovery scans), so the old check flipped a
+   * long-online device to 'offline' on its very first failed probe.
+   */
+  private lastProbeOk = new Map<number, number>();
+
   constructor(
     private db: Db,
     private events: EventsService,
+    /** Injectable for tests (fake ping executor); defaults to the system `ping`. */
+    private executor: Executor = new SystemExecutor(),
   ) {}
 
   /** Merge discovered devices into the inventory (upsert by IP). */
@@ -404,9 +415,10 @@ export class DevicesService {
   async refreshDevice(id: number): Promise<DeviceRecord | undefined> {
     const device = await this.get(id);
     if (!device) return undefined;
-    const probe = new PingProbe(new SystemExecutor());
+    const probe = new PingProbe(this.executor);
     const result = await probe.probe(device.ip, 1000);
     const now = nowIso();
+    if (result.reachable) this.lastProbeOk.set(device.id, Date.now());
     const status: DeviceStatus = result.reachable ? 'online' : device.status;
     const hostname = result.reachable ? (await reverseLookup(device.ip) || device.hostname) : device.hostname;
     await this.db.execute(
@@ -439,10 +451,11 @@ export class DevicesService {
    * skipped entirely. `WHERE id > ? ORDER BY id` is immune to that.
    */
   async runWatchdog(): Promise<{ scanned: number; changed: number }> {
-    const probe = new PingProbe(new SystemExecutor());
+    const probe = new PingProbe(this.executor);
     let scanned = 0;
     let changed = 0;
     let afterId = 0;
+    const seenIds = new Set<number>();
     for (;;) {
       const rows = await this.db.query<Record<string, unknown>>(
         `SELECT id, name, ip, mac, hostname, vendor, device_type, os, status, source,
@@ -457,11 +470,21 @@ export class DevicesService {
       const results = await probe.sweep(ips, { timeoutMs: 1000, concurrency: 30 });
       const now = Date.now();
       for (const device of devices) {
+        seenIds.add(device.id);
         const r = results.get(device.ip);
         const isOnline = Boolean(r?.reachable);
+        // Grace clock: refreshed on every successful probe; seeded from the
+        // persisted last_seen_at on the first failure after a restart, so a
+        // device that was already down is still marked offline promptly.
+        if (isOnline) {
+          this.lastProbeOk.set(device.id, now);
+        } else if (!this.lastProbeOk.has(device.id)) {
+          this.lastProbeOk.set(device.id, Date.parse(device.lastSeenAt ?? '0') || 0);
+        }
+        const lastOk = this.lastProbeOk.get(device.id) ?? 0;
         const next: DeviceStatus = isOnline
           ? 'online'
-          : now - (Date.parse(device.lastSeenAt ?? '0') || 0) > OFFLINE_AFTER_MS
+          : now - lastOk > OFFLINE_AFTER_MS
             ? 'offline'
             : device.status;
         if (device.status !== next) {
@@ -486,6 +509,10 @@ export class DevicesService {
       const last = devices[devices.length - 1];
       if (last) afterId = last.id;
       if (devices.length < 500) break;
+    }
+    // Forget devices that left the inventory (deleted or IP changed).
+    for (const id of this.lastProbeOk.keys()) {
+      if (!seenIds.has(id)) this.lastProbeOk.delete(id);
     }
     return { scanned, changed };
   }
