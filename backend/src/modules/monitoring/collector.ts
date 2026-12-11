@@ -45,7 +45,15 @@ export async function scrapeNodeExporter(url: string, timeoutMs = 5000): Promise
     if (!res.ok) throw new Error(`scrape returned HTTP ${res.status}`);
     const text = await res.text();
     if (text.length > 5_000_000) throw new Error('scrape response too large');
-    return parsePrometheusText(text);
+    const series = parsePrometheusText(text);
+    // An HTTP 200 with an empty body or an HTML error page (proxy, captive
+    // portal, load-balancer splash) parses to zero series. Ingesting that
+    // would overwrite the in-memory counter baselines with zeros, and the
+    // NEXT successful scrape would compute deltas against zero — a huge fake
+    // spike for every rate metric. Treat it as a scrape failure so the
+    // baselines stay untouched.
+    if (series.length === 0) throw new Error('scrape response contained no parsable metrics');
+    return series;
   } finally {
     clearTimeout(timer);
   }

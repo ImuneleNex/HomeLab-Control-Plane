@@ -17,6 +17,14 @@ import { logger } from '../../logger.js';
 export class MonitoringScheduler {
   private timers: NodeJS.Timeout[] = [];
   private prevCounters = new Map<number, Record<string, number>>();
+  /**
+   * Single-flight guard: a slow scrape cycle (several unreachable hosts,
+   * 5 s timeout each) used to overlap with the next interval tick or a
+   * manual POST /collect — two concurrent collectOnce() calls raced on the
+   * shared prevCounters map and ingested duplicate samples computed from the
+   * same baselines. Overlapping runs are now dropped instead.
+   */
+  private collecting = false;
 
   constructor(
     private db: Db,
@@ -51,6 +59,19 @@ export class MonitoringScheduler {
   }
 
   async collectOnce(): Promise<number> {
+    if (this.collecting) {
+      logger.warn('collection already in progress — skipping overlapping run');
+      return 0;
+    }
+    this.collecting = true;
+    try {
+      return await this.collectAll();
+    } finally {
+      this.collecting = false;
+    }
+  }
+
+  private async collectAll(): Promise<number> {
     const hosts = await this.hosts.enabled();
     let scraped = 0;
     for (const host of hosts) {
