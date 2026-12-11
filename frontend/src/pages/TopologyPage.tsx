@@ -204,7 +204,12 @@ function TopologyInner() {
   // ---- layout persistence (P1-3: final positions straight from changes) ----
   const onNodesChangeHandler = useCallback(
     (changes: NodeChange<TopologyFlowNode>[]) => {
-      onNodesChange(changes);
+      // Node removal is server-driven only (the context menu / detail panel
+      // call DELETE /api/topology/nodes/:id). ReactFlow's default keyboard
+      // deletion (Backspace/Delete) would drop the node from local state
+      // while it stays in the database — it reappears on the next snapshot.
+      // Edges already guard this; nodes now do too.
+      onNodesChange(changes.filter((c) => c.type !== 'remove'));
       const positions = collectFinalPositions(changes, (id) => Number(id.replace('n-', '')));
       if (positions.length > 0) saverRef.current?.schedule(positions);
     },
@@ -503,7 +508,15 @@ function TopologyInner() {
         const jsonEdges = (data?.edges ?? []).filter(
           (e) => visible.has(`n-${e.sourceNodeId}`) && visible.has(`n-${e.targetNodeId}`),
         );
-        const payload = serializeTopologyJson(jsonNodes, jsonEdges, groups);
+        // Group membership must be filtered too: the import validator rejects
+        // a bundle whose group references a node missing from the file, so an
+        // unfiltered `groups` list made every filtered export impossible to
+        // re-import while a filter was active.
+        const jsonGroups = (groups ?? []).map((g) => ({
+          ...g,
+          nodeIds: (g.nodeIds ?? []).filter((id) => visible.has(`n-${id}`)),
+        }));
+        const payload = serializeTopologyJson(jsonNodes, jsonEdges, jsonGroups);
         downloadBlob(new Blob([payload], { type: 'application/json' }), `topology-${base}.json`);
       } else if (format === 'png') {
         void exportPng(filteredNodes, filteredEdges, vp, width, height).catch((err) =>

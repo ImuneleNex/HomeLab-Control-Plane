@@ -21,8 +21,12 @@ export function useEvents(): UseEventsResult {
   useEffect(() => {
     let closed = false;
     let retryMs = 1000;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = (): void => {
+      // A scheduled retry may fire after cleanup (unmount) — never resurrect
+      // a socket then.
+      if (closed) return;
       const token = getAccessToken();
       if (!token) return;
       const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
@@ -36,11 +40,19 @@ export function useEvents(): UseEventsResult {
         retryMs = 1000;
         ws.send(JSON.stringify({ type: 'auth', token }));
       };
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         setConnected(false);
         if (closed) return;
-        setTimeout(connect, retryMs);
-        retryMs = Math.min(retryMs * 2, 15000);
+        if (ev.code === 4401) {
+          // The hub rejected our token (expired/revoked): a hot reconnect loop
+          // would just spam the server. Retry slowly instead — the REST flow
+          // may refresh the token in the meantime, and the next attempt will
+          // pick it up (connect() re-reads it every time).
+          retryTimer = setTimeout(connect, 20_000);
+          return;
+        }
+        retryTimer = setTimeout(connect, retryMs);
+        retryMs = Math.min(retryMs * 2, 15_000);
       };
       ws.onmessage = (msg) => {
         try {
@@ -56,6 +68,10 @@ export function useEvents(): UseEventsResult {
     connect();
     return () => {
       closed = true;
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       wsRef.current?.close();
     };
   }, []);
