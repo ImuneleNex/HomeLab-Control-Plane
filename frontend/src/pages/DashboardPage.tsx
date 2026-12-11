@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
 import { api } from '../api/client';
+import { ErrorState } from '../components/ErrorState';
 import { StatCard } from '../components/StatCard';
 import { Spinner } from '../components/Spinner';
 import { useAsync } from '../lib/useAsync';
@@ -10,10 +11,10 @@ const POLL = 15000;
 
 export function DashboardPage() {
   const { data: status, run: reloadStatus } = useAsync(() => api.systemStatus(), []);
-  const { data: overview, run: reloadOverview } = useAsync(() => api.overview(), []);
+  const { data: overview, error: errOverview, run: reloadOverview } = useAsync(() => api.overview(), []);
   const { data: deviceStats, run: reloadDevices } = useAsync(() => api.deviceStats(), []);
-  const { data: alerts, run: reloadAlerts } = useAsync(() => api.alerts({ status: 'open', limit: 50 }), []);
-  const { data: events, run: reloadEvents } = useAsync(() => api.events(30), []);
+  const { data: alerts, error: errAlerts, run: reloadAlerts } = useAsync(() => api.alerts({ status: 'open', limit: 50 }), []);
+  const { data: events, error: errEvents, run: reloadEvents } = useAsync(() => api.events(30), []);
 
   usePolling(() => {
     void reloadStatus().catch(() => {});
@@ -37,7 +38,9 @@ export function DashboardPage() {
       <div className="grid cols-2" style={{ marginTop: 16 }}>
         <div className="card">
           <div className="card-title">Хосты мониторинга</div>
-          {overview === null ? (
+          {errOverview !== null && overview === null ? (
+            <ErrorState error={errOverview} onRetry={() => void reloadOverview().catch(() => {})} />
+          ) : overview === null ? (
             <Spinner />
           ) : overview.hosts.length === 0 ? (
             <div className="muted small">
@@ -85,7 +88,9 @@ export function DashboardPage() {
 
         <div className="card">
           <div className="card-title">Последние оповещения</div>
-          {alerts === null ? (
+          {errAlerts !== null && alerts === null ? (
+            <ErrorState error={errAlerts} onRetry={() => void reloadAlerts().catch(() => {})} />
+          ) : alerts === null ? (
             <Spinner />
           ) : alerts.alerts.length === 0 ? (
             <div className="muted small">Нет открытых оповещений. Отлично!</div>
@@ -120,7 +125,9 @@ export function DashboardPage() {
           <span className="small muted">в реальном времени</span>
         </div>
         <div className="small">
-          {events === null ? (
+          {errEvents !== null && events === null ? (
+            <ErrorState error={errEvents} onRetry={() => void reloadEvents().catch(() => {})} />
+          ) : events === null ? (
             <Spinner />
           ) : events.events.length === 0 ? (
             <div className="muted">Пока нет событий</div>

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { api } from '../api/client';
+import { ErrorState } from '../components/ErrorState';
 import { Modal } from '../components/Modal';
 import { Spinner } from '../components/Spinner';
 import { useToast } from '../components/Toast';
@@ -9,8 +10,8 @@ import type { Role, User } from '../api/types';
 
 export function UsersPage() {
   const toast = useToast();
-  const { data, run } = useAsync(() => api.users(), []);
-  const { data: audit, run: reloadAudit } = useAsync(() => api.audit(100), []);
+  const { data, error: errData, run } = useAsync(() => api.users(), []);
+  const { data: audit, error: errAudit, run: reloadAudit } = useAsync(() => api.audit(100), []);
   const [showForm, setShowForm] = useState(false);
 
   async function remove(u: User) {
@@ -45,7 +46,9 @@ export function UsersPage() {
 
       <div className="card">
         <div className="card-title">Учётные записи</div>
-        {data === null ? (
+        {errData !== null && data === null ? (
+          <ErrorState error={errData} onRetry={() => void run().catch(() => {})} />
+        ) : data === null ? (
           <Spinner />
         ) : data.users.length === 0 ? (
           <div className="muted small">Пользователей нет</div>
@@ -103,7 +106,9 @@ export function UsersPage() {
           <span>Журнал аудита</span>
           <button className="btn ghost small" onClick={() => void reloadAudit().catch(() => {})}>Обновить</button>
         </div>
-        {audit === null ? (
+        {errAudit !== null && audit === null ? (
+          <ErrorState error={errAudit} onRetry={() => void reloadAudit().catch(() => {})} />
+        ) : audit === null ? (
           <Spinner />
         ) : audit.entries.length === 0 ? (
           <div className="muted small">Действий пока не было</div>

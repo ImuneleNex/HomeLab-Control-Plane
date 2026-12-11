@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { api } from '../api/client';
+import { ErrorState } from '../components/ErrorState';
 import { Modal } from '../components/Modal';
 import { Spinner } from '../components/Spinner';
 import { useToast } from '../components/Toast';
@@ -18,7 +19,7 @@ const POLL = 20000;
 
 export function DevicesPage() {
   const toast = useToast();
-  const { data, run } = useAsync(() => api.devices({ limit: 500 }), []);
+  const { data, error: errData, run } = useAsync(() => api.devices({ limit: 500 }), []);
   const { data: caps, run: reloadCaps } = useAsync(() => api.discoveryCapabilities(), []);
   const [showForm, setShowForm] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -52,7 +53,14 @@ export function DevicesPage() {
 
       <div className="btn-row" style={{ marginBottom: 16 }}>
         <button onClick={() => setShowForm(true)}>Добавить устройство</button>
-        <button className="btn ghost" onClick={startScan} disabled={scanning || !caps?.ping}>
+        <button
+          className="btn ghost"
+          onClick={startScan}
+          // Disable only when capabilities LOADED and say ping is unavailable.
+          // A failed caps fetch must not lock the button forever — the scan
+          // endpoint reports its own errors.
+          disabled={scanning || (caps !== null && !caps.ping)}
+        >
           {scanning ? 'Сканирование…' : 'Сканировать сеть'}
         </button>
       </div>
@@ -89,7 +97,9 @@ export function DevicesPage() {
         </div>
       )}
 
-      {data === null ? (
+      {errData !== null && data === null ? (
+        <ErrorState error={errData} onRetry={() => void run().catch(() => {})} />
+      ) : data === null ? (
         <Spinner label="Загрузка устройств…" />
       ) : data.devices.length === 0 ? (
         <div className="card muted">

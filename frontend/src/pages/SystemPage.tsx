@@ -1,4 +1,5 @@
 import { api } from '../api/client';
+import { ErrorState } from '../components/ErrorState';
 import { StatCard } from '../components/StatCard';
 import { Spinner } from '../components/Spinner';
 import { useAsync } from '../lib/useAsync';
@@ -8,8 +9,8 @@ import { duration } from '../lib/format';
 const POLL = 30000;
 
 export function SystemPage() {
-  const { data: status, run: reloadStatus } = useAsync(() => api.systemStatus(), []);
-  const { data: info } = useAsync(() => api.systemInfo(), []);
+  const { data: status, error: errStatus, run: reloadStatus } = useAsync(() => api.systemStatus(), []);
+  const { data: info, error: errInfo } = useAsync(() => api.systemInfo(), []);
   const { data: caps } = useAsync(() => api.systemCapabilities(), []);
 
   usePolling(() => {
@@ -20,7 +21,11 @@ export function SystemPage() {
     <div>
       <h1>Система</h1>
 
-      {status === null || info === null ? (
+      {errStatus !== null && status === null ? (
+        <ErrorState error={errStatus} onRetry={() => void reloadStatus().catch(() => {})} />
+      ) : errInfo !== null && info === null ? (
+        <ErrorState error={errInfo} />
+      ) : status === null || info === null ? (
         <Spinner />
       ) : (
         <>

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { ErrorState } from '../components/ErrorState';
 import { Modal } from '../components/Modal';
 import { Spinner } from '../components/Spinner';
 import { useToast } from '../components/Toast';
@@ -9,7 +10,7 @@ import type { DockerContainer, DockerHost } from '../api/types';
 
 export function DockerPage() {
   const toast = useToast();
-  const { data, run } = useAsync(() => api.dockerHosts(), []);
+  const { data, error: errData, run } = useAsync(() => api.dockerHosts(), []);
   const [hostId, setHostId] = useState<number | null>(null);
   const [showAdd, setShowAdd] = useState(false);
 
@@ -38,7 +39,9 @@ export function DockerPage() {
         <button onClick={() => setShowAdd(true)}>Добавить Docker хост</button>
       </div>
 
-      {data === null ? (
+      {errData !== null && data === null ? (
+        <ErrorState error={errData} onRetry={() => void run().catch(() => {})} />
+      ) : data === null ? (
         <Spinner />
       ) : data.hosts.length === 0 ? (
         <div className="card muted">
@@ -107,12 +110,15 @@ export function DockerPage() {
 }
 
 function HostPanel({ host }: { host: DockerHost }) {
-  const { data, run } = useAsync(
+  const { data, error, run } = useAsync(
     () => api.containers(host.id),
     [host.id],
   );
   const [logsFor, setLogsFor] = useState<DockerContainer | null>(null);
 
+  if (error !== null && data === null) {
+    return <ErrorState error={error} onRetry={() => void run().catch(() => {})} />;
+  }
   if (data === null) return <Spinner />;
 
   return (
@@ -193,10 +199,12 @@ function ActionButtons({ hostId, container, onDone }: { hostId: number; containe
 }
 
 function LogsModal({ hostId, container, onClose }: { hostId: number; container: DockerContainer; onClose: () => void }) {
-  const { data } = useAsync(() => api.containerLogs(hostId, container.id, 500), [hostId, container.id]);
+  const { data, error } = useAsync(() => api.containerLogs(hostId, container.id, 500), [hostId, container.id]);
   return (
     <Modal title={`Логи: ${container.name}`} onClose={onClose}>
-      {data === null ? (
+      {error !== null && data === null ? (
+        <ErrorState error={error} />
+      ) : data === null ? (
         <Spinner />
       ) : (
         <pre className="mono" style={{ maxHeight: 400, overflow: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>

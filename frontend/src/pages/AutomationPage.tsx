@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { api } from '../api/client';
+import { ErrorState } from '../components/ErrorState';
 import { Modal } from '../components/Modal';
 import { Spinner } from '../components/Spinner';
 import { useToast } from '../components/Toast';
@@ -9,8 +10,8 @@ import type { Automation, AutomationAction } from '../api/types';
 
 export function AutomationPage() {
   const toast = useToast();
-  const { data, run } = useAsync(() => api.automations(), []);
-  const { data: runs, run: reloadRuns } = useAsync(() => api.automationRuns(undefined, 30), []);
+  const { data, error: errData, run } = useAsync(() => api.automations(), []);
+  const { data: runs, error: errRuns, run: reloadRuns } = useAsync(() => api.automationRuns(undefined, 30), []);
   const [showForm, setShowForm] = useState(false);
 
   async function toggle(a: Automation) {
@@ -55,7 +56,9 @@ export function AutomationPage() {
 
       <div className="card">
         <div className="card-title">Сценарии</div>
-        {data === null ? (
+        {errData !== null && data === null ? (
+          <ErrorState error={errData} onRetry={() => void run().catch(() => {})} />
+        ) : data === null ? (
           <Spinner />
         ) : data.automations.length === 0 ? (
           <div className="muted small">Сценариев нет. Создайте, например: «если CPU &gt; 90% — перезапустить контейнер».</div>
@@ -99,7 +102,9 @@ export function AutomationPage() {
           <span>Последние запуски</span>
           <button className="btn ghost small" onClick={() => void reloadRuns().catch(() => {})}>Обновить</button>
         </div>
-        {runs === null ? (
+        {errRuns !== null && runs === null ? (
+          <ErrorState error={errRuns} onRetry={() => void reloadRuns().catch(() => {})} />
+        ) : runs === null ? (
           <Spinner />
         ) : runs.runs.length === 0 ? (
           <div className="muted small">Запусков пока не было</div>

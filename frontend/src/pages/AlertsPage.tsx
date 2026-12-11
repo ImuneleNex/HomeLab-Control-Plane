@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { api } from '../api/client';
+import { ErrorState } from '../components/ErrorState';
 import { Modal } from '../components/Modal';
 import { Spinner } from '../components/Spinner';
 import { useToast } from '../components/Toast';
@@ -9,10 +10,10 @@ import type { Severity } from '../api/types';
 
 export function AlertsPage() {
   const toast = useToast();
-  const { data: rules, run: reloadRules } = useAsync(() => api.alertRules(), []);
-  const { data: channels, run: reloadChannels } = useAsync(() => api.channels(), []);
-  const { data: alerts, run: reloadAlerts } = useAsync(() => api.alerts({ limit: 200 }), []);
-  const { data: deliveries, run: reloadDeliveries } = useAsync(() => api.notifications(), []);
+  const { data: rules, error: errRules, run: reloadRules } = useAsync(() => api.alertRules(), []);
+  const { data: channels, error: errChannels, run: reloadChannels } = useAsync(() => api.channels(), []);
+  const { data: alerts, error: errAlerts, run: reloadAlerts } = useAsync(() => api.alerts({ limit: 200 }), []);
+  const { data: deliveries, error: errDeliveries, run: reloadDeliveries } = useAsync(() => api.notifications(), []);
   const [showRule, setShowRule] = useState(false);
   const [showChannel, setShowChannel] = useState(false);
 
@@ -59,7 +60,9 @@ export function AlertsPage() {
           <span>Текущие оповещения</span>
           <button className="btn ghost small" onClick={() => void reloadAlerts().catch(() => {})}>Обновить</button>
         </div>
-        {alerts === null ? (
+        {errAlerts !== null && alerts === null ? (
+          <ErrorState error={errAlerts} onRetry={() => void reloadAlerts().catch(() => {})} />
+        ) : alerts === null ? (
           <Spinner />
         ) : alerts.alerts.length === 0 ? (
           <div className="muted small">Нет оповещений</div>
@@ -109,7 +112,9 @@ export function AlertsPage() {
           <span>Доставка уведомлений</span>
           <button className="btn ghost small" onClick={() => void reloadDeliveries().catch(() => {})}>Обновить</button>
         </div>
-        {deliveries === null ? (
+        {errDeliveries !== null && deliveries === null ? (
+          <ErrorState error={errDeliveries} onRetry={() => void reloadDeliveries().catch(() => {})} />
+        ) : deliveries === null ? (
           <Spinner />
         ) : deliveries.notifications.length === 0 ? (
           <div className="muted small">Доставок ещё не было (лог появляется при отправке по каналам).</div>
@@ -146,7 +151,9 @@ export function AlertsPage() {
       <div className="grid cols-2" style={{ marginTop: 16 }}>
         <div className="card">
           <div className="card-title">Правила</div>
-          {rules === null ? (
+          {errRules !== null && rules === null ? (
+            <ErrorState error={errRules} onRetry={() => void reloadRules().catch(() => {})} />
+          ) : rules === null ? (
             <Spinner />
           ) : rules.rules.length === 0 ? (
             <div className="muted small">{'Правил нет. Создайте правило, например: CPU > 90%'}</div>
@@ -178,7 +185,9 @@ export function AlertsPage() {
 
         <div className="card">
           <div className="card-title">Каналы</div>
-          {channels === null ? (
+          {errChannels !== null && channels === null ? (
+            <ErrorState error={errChannels} onRetry={() => void reloadChannels().catch(() => {})} />
+          ) : channels === null ? (
             <Spinner />
           ) : channels.channels.length === 0 ? (
             <div className="muted small">Каналов нет. Добавьте Telegram или webhook.</div>

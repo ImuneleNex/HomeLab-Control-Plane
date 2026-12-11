@@ -22,6 +22,7 @@ import '@xyflow/react/dist/style.css';
 import { api, ApiError } from '../api/client';
 import type { TopologyNode, TopologySnapshot } from '../api/types';
 import { useToast } from '../components/Toast';
+import { ErrorState } from '../components/ErrorState';
 import { Spinner } from '../components/Spinner';
 import { useAuth } from '../auth/store';
 import { useAsync } from '../lib/useAsync';
@@ -93,7 +94,7 @@ function TopologyInner() {
   const { user } = useAuth();
   const canWrite = user?.role === 'admin' || user?.role === 'operator';
 
-  const { data, run } = useAsync<TopologySnapshot>(() => api.topology(), []);
+  const { data, error: errData, run } = useAsync<TopologySnapshot>(() => api.topology(), []);
   const { subscribe } = useEvents();
 
   const [nodes, setNodes, onNodesChange] = useNodesState<TopologyFlowNode>([]);
@@ -573,6 +574,9 @@ function TopologyInner() {
     [canWrite, setEdges, toast],
   );
 
+  if (errData !== null && data === null) {
+    return <ErrorState error={errData} onRetry={() => void run().catch(() => {})} />;
+  }
   if (data === null) {
     return <Spinner label="Загрузка топологии…" />;
   }

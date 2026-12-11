@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { ErrorState } from '../components/ErrorState';
 import { Spinner } from '../components/Spinner';
 import { useAsync } from '../lib/useAsync';
 import { bytes, percent } from '../lib/format';
 
 export function StoragePage() {
-  const { data, run } = useAsync(() => api.storageSummary(), []);
+  const { data, error: errData, run } = useAsync(() => api.storageSummary(), []);
   const [hostId, setHostId] = useState<number | null>(null);
 
   useEffect(() => {
@@ -18,7 +19,9 @@ export function StoragePage() {
     <div>
       <h1>Хранилище</h1>
 
-      {data === null ? (
+      {errData !== null && data === null ? (
+        <ErrorState error={errData} onRetry={() => void run().catch(() => {})} />
+      ) : data === null ? (
         <Spinner />
       ) : data.hosts.length === 0 ? (
         <div className="card muted">Нет данных о хранилищах. Добавьте хост мониторинга с агентом.</div>
@@ -70,14 +73,16 @@ export function StoragePage() {
 }
 
 function HostStorage({ hostId, name }: { hostId: number; name: string }) {
-  const { data: disks } = useAsync(() => api.disks(hostId), [hostId]);
-  const { data: fs } = useAsync(() => api.filesystems(hostId), [hostId]);
+  const { data: disks, error: errDisks } = useAsync(() => api.disks(hostId), [hostId]);
+  const { data: fs, error: errFs } = useAsync(() => api.filesystems(hostId), [hostId]);
 
   return (
     <div className="grid cols-2" style={{ marginTop: 16 }}>
       <div className="card">
         <div className="card-title">Файловые системы · {name}</div>
-        {fs === null ? (
+        {errFs !== null && fs === null ? (
+          <ErrorState error={errFs} />
+        ) : fs === null ? (
           <Spinner />
         ) : fs.filesystems.length === 0 ? (
           <div className="muted small">Нет данных</div>
@@ -114,7 +119,9 @@ function HostStorage({ hostId, name }: { hostId: number; name: string }) {
 
       <div className="card">
         <div className="card-title">Диски (SMART)</div>
-        {disks === null ? (
+        {errDisks !== null && disks === null ? (
+          <ErrorState error={errDisks} />
+        ) : disks === null ? (
           <Spinner />
         ) : disks.disks.length === 0 ? (
           <div className="muted small">

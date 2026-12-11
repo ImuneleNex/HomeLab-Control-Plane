@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api/client';
+import { ErrorState } from '../components/ErrorState';
 import { LineChart } from '../components/LineChart';
 import { Modal } from '../components/Modal';
 import { Spinner } from '../components/Spinner';
@@ -14,7 +15,7 @@ const POLL = 15000;
 
 export function MonitoringPage() {
   const toast = useToast();
-  const { data, run } = useAsync(() => api.overview(), []);
+  const { data, error: errData, run } = useAsync(() => api.overview(), []);
   const [selected, setSelected] = useState<number | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [metric, setMetric] = useState<string>('cpu.usage_percent');
@@ -56,7 +57,9 @@ export function MonitoringPage() {
         </button>
       </div>
 
-      {data === null ? (
+      {errData !== null && data === null ? (
+        <ErrorState error={errData} onRetry={() => void run().catch(() => {})} />
+      ) : data === null ? (
         <Spinner />
       ) : data.hosts.length === 0 ? (
         <div className="card muted">
@@ -138,7 +141,7 @@ function HostDetail({
   const [rotating, setRotating] = useState(false);
   const [rotatedToken, setRotatedToken] = useState<string | null>(null);
   const { data: names } = useAsync(() => api.metricNames(host.host.id), [host.host.id]);
-  const { data: series } = useAsync(
+  const { data: series, error: errSeries, run: reloadSeries } = useAsync(
     () => api.metricRange(host.host.id, metric, new Date(Date.now() - 60 * 60_000).toISOString(), new Date().toISOString(), 500),
     [host.host.id, metric],
   );
@@ -188,7 +191,9 @@ function HostDetail({
             ))}
           </select>
         </div>
-        {series === null ? (
+        {errSeries !== null && series === null ? (
+          <ErrorState error={errSeries} onRetry={() => void reloadSeries().catch(() => {})} />
+        ) : series === null ? (
           <Spinner />
         ) : series.points.length === 0 ? (
           <div className="muted small">Нет данных за последний час</div>
