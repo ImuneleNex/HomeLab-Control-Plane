@@ -111,4 +111,69 @@ describe('automation cooldown (regression: stale engine cache)', () => {
 
     expect(await service.runs(automation.id)).toHaveLength(2);
   });
+
+  // ---------- hourly budget (regression: skipped runs inflated the counter) ----------
+
+  it('does not let budget-skipped runs block real executions', async () => {
+    // Seed 5 skipped records inside the last hour — more than the budget.
+    const automation = await service.create(
+      {
+        name: 'budget-starvation-test',
+        trigger: { type: 'event', eventType: 'test.ping' },
+        condition: { type: 'event', eventType: 'test.ping' },
+        actions: [{ type: 'create_alert', message: 'ping received' }],
+        cooldownSeconds: 0,
+        maxExecutionsPerHour: 2,
+      },
+      null,
+    );
+    const now = new Date().toISOString();
+    for (let i = 0; i < 5; i++) {
+      await db.execute(
+        `INSERT INTO automation_runs (automation_id, triggered_at, condition_met, status, result, error, created_at)
+         VALUES (?, ?, 0, 'skipped', '[]', 'превышен лимит запусков за час', ?)`,
+        [automation.id, now, now],
+      );
+    }
+
+    // Before the fix the 5 seeded skips counted against the budget (5 >= 2)
+    // and the automation never ran again. Real runs must still execute.
+    await emitPing();
+    await waitFor(async () => (await service.runs(automation.id, 200)).filter((r) => r.status === 'completed').length === 1);
+
+    const completed = (await service.runs(automation.id, 200)).filter((r) => r.status === 'completed');
+    expect(completed).toHaveLength(1);
+    expect(completed[0]!.conditionMet).toBe(true);
+  });
+
+  it('counts only real runs toward the budget and run_count', async () => {
+    const automation = await service.create(
+      {
+        name: 'budget-exhaustion-test',
+        trigger: { type: 'event', eventType: 'test.ping' },
+        condition: { type: 'event', eventType: 'test.ping' },
+        actions: [{ type: 'create_alert', message: 'ping received' }],
+        cooldownSeconds: 0,
+        maxExecutionsPerHour: 1,
+      },
+      null,
+    );
+
+    await emitPing(); // real run #1 (budget: 1/1)
+    await waitFor(async () => (await service.runs(automation.id)).filter((r) => r.status === 'completed').length === 1);
+
+    await emitPing(); // budget exhausted → skipped record
+    await emitPing(); // another skip
+    await sleep(500);
+
+    const runs = await service.runs(automation.id, 200);
+    const completed = runs.filter((r) => r.status === 'completed');
+    const skipped = runs.filter((r) => r.status === 'skipped');
+    expect(completed).toHaveLength(1);
+    expect(skipped.length).toBeGreaterThanOrEqual(1);
+
+    // run_count must track real runs only (skips must not inflate it).
+    const record = await service.get(automation.id);
+    expect(record?.runCount).toBe(1);
+  });
 });

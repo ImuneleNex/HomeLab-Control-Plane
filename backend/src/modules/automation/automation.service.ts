@@ -341,10 +341,13 @@ export class AutomationService {
 
     this.inFlight.add(automation.id);
     try {
-      // Hourly budget
+      // Hourly budget — counts REAL runs only (condition_met = 1). Budget
+      // 'skipped' records are observational; counting them too let a storm of
+      // skips inflate the counter so far that legitimate runs stayed blocked
+      // long after the real ones aged out of the window (starvation).
       const hourAgo = new Date(Date.now() - 3600_000).toISOString();
       const count = await this.db.queryOne<{ n: number }>(
-        'SELECT COUNT(*) AS n FROM automation_runs WHERE automation_id = ? AND triggered_at >= ?',
+        'SELECT COUNT(*) AS n FROM automation_runs WHERE automation_id = ? AND triggered_at >= ? AND condition_met = 1',
         [automation.id, hourAgo],
       );
       if (Number(count?.n ?? 0) >= automation.maxExecutionsPerHour) {
@@ -559,18 +562,22 @@ export class AutomationService {
     error: string,
   ): Promise<void> {
     const now = nowIso();
+    // The run record itself is always persisted (observability), but
+    // run_count / last_run_at track REAL runs only — skipped attempts must
+    // not inflate the counters the budget and cooldown are measured against.
     await this.db.execute(
       `INSERT INTO automation_runs (automation_id, triggered_at, condition_met, status, result, error, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [automation.id, now, conditionMet ? 1 : 0, status, JSON.stringify(result), error, now],
     );
-    await this.db.execute('UPDATE automations SET run_count = run_count + 1, last_run_at = ? WHERE id = ?', [
-      now,
-      automation.id,
-    ]);
-    // Engine-local cooldown source (see lastRunMs above). Only real runs arm
-    // the cooldown — budget 'skipped' records must not suppress future runs.
-    if (conditionMet) this.lastRunMs.set(automation.id, Date.now());
+    if (conditionMet) {
+      await this.db.execute('UPDATE automations SET run_count = run_count + 1, last_run_at = ? WHERE id = ?', [
+        now,
+        automation.id,
+      ]);
+      // Engine-local cooldown source (see lastRunMs above).
+      this.lastRunMs.set(automation.id, Date.now());
+    }
   }
 }
 
