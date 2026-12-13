@@ -145,7 +145,7 @@ export class DevicesService {
       // discovery signals — it pairs with the device_type lock above.
       addCaseCol('type_source', `CASE WHEN ? = 'unknown' OR type_source = 'manual' THEN type_source ELSE ? END`, (e) => [e.d.typeSource ?? 'unknown', e.d.typeSource ?? 'unknown']);
       addCaseCol('type_confidence', `CASE WHEN ? = 0 OR type_source = 'manual' THEN type_confidence ELSE ? END`, (e) => [e.d.typeConfidence ?? 0, e.d.typeConfidence ?? 0]);
-      addCaseCol('metadata', '?', (e) => [JSON.stringify(e.d.metadata)]);
+      addCaseCol('metadata', `CASE WHEN ? = '{}' THEN metadata ELSE ? END`, (e) => [JSON.stringify(e.d.metadata), JSON.stringify(e.d.metadata)]);
       addCaseCol('subnet', '?', (e) => [e.subnet]);
       sets.push('last_seen_at = ?');
       params.push(now);
