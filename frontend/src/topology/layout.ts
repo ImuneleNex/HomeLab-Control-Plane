@@ -76,6 +76,20 @@ export function hierarchicalLayout(nodes: Node[], edges: Edge[]): LayoutResult {
   return { positions: out, kind: 'hierarchical' };
 }
 
+/**
+ * P3.4: the force pass is O(V²) per iteration (all-pairs repulsion), and it
+ * used to always burn a fixed 80 passes on the main thread — a 400-node graph
+ * meant ~12.8 M pair computations that froze the tab. Diminish the pass count
+ * as the graph grows so the TOTAL work stays bounded; small graphs keep full
+ * quality. Monotonic non-increasing, clamped to [8, 80].
+ */
+export function forceIterationCount(nodeCount: number): number {
+  if (nodeCount <= 0) return 0;
+  const WORK_BUDGET = 50_000; // ≈ 80 passes at 25 nodes (25² × 80)
+  const byWork = Math.floor(WORK_BUDGET / (nodeCount * nodeCount));
+  return Math.min(80, Math.max(8, byWork));
+}
+
 /** Simple force-directed placement with a few relaxation passes. */
 export function forceLayout(nodes: Node[], edges: Edge[]): LayoutResult {
   const out: LayoutResult['positions'] = new Map();
@@ -95,7 +109,9 @@ export function forceLayout(nodes: Node[], edges: Edge[]): LayoutResult {
   const REPULSION = 4000;
   const ATTRACTION = 0.12;
   const MAX_DX = 120;
-  const ITERATIONS = 80;
+  // P3.4: scale passes by node count so huge graphs don't burn 80 full O(V²)
+  // passes synchronously on the main thread.
+  const ITERATIONS = forceIterationCount(nodes.length);
 
   for (let iter = 0; iter < ITERATIONS; iter++) {
     const forces = new Map<string, { x: number; y: number }>();

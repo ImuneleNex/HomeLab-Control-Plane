@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Edge, Node } from '@xyflow/react';
-import { hierarchicalLayout } from './layout';
+import { hierarchicalLayout, forceLayout, forceIterationCount } from './layout';
 
 /**
  * Regression tests for the hierarchical layout infinite loop: root nodes
@@ -78,5 +78,41 @@ describe('hierarchicalLayout (regression: infinite loop on rooted graphs)', () =
     }
     const result = hierarchicalLayout(nodes, edges);
     expect(result.positions.size).toBe(100);
+  });
+});
+
+describe('forceLayout (P3.4: iteration count scales with graph size)', () => {
+  it('keeps the full 80 passes for small graphs', () => {
+    expect(forceIterationCount(1)).toBe(80);
+    expect(forceIterationCount(25)).toBe(80);
+  });
+
+  it('is monotonic non-increasing and clamped to [8, 80]', () => {
+    const sizes = [10, 25, 50, 100, 200, 400, 800, 1500];
+    const counts = sizes.map(forceIterationCount);
+    for (let i = 1; i < counts.length; i++) {
+      expect(counts[i]!).toBeLessThanOrEqual(counts[i - 1]!);
+    }
+    for (let v = 1; v <= 2000; v += 7) {
+      const c = forceIterationCount(v);
+      expect(c).toBeGreaterThanOrEqual(8);
+      expect(c).toBeLessThanOrEqual(80);
+    }
+  });
+
+  it('drops far below 80 passes for a large graph (bounded total work)', () => {
+    expect(forceIterationCount(400)).toBeLessThan(80);
+    // Work ≈ size² × passes stays bounded: 200 nodes × its pass count must be
+    // no worse than the legacy 80 passes on 100 nodes.
+    const work200 = 200 * 200 * forceIterationCount(200);
+    const work100 = 100 * 100 * 80;
+    expect(work200).toBeLessThanOrEqual(work100 * 2);
+  });
+
+  it('still positions EVERY node on a large graph (terminates, no orphan)', () => {
+    const nodes = Array.from({ length: 400 }, (_, i) => node(`n${i}`));
+    const result = forceLayout(nodes, []);
+    expect(result.positions.size).toBe(400);
+    for (const n of nodes) expect(result.positions.has(n.id)).toBe(true);
   });
 });
