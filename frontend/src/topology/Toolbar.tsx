@@ -172,19 +172,25 @@ export function Toolbar({
 
         <div className="topo-toolbar-row topo-actions">
           <span className="topo-filter-label">Раскладка:</span>
-          {(['hierarchical', 'force', 'circular', 'manual'] as const).map((kind) => (
-            <button key={kind} className="btn tiny ghost" disabled={layoutBusy} onClick={() => onLayout(kind)}>
-              {kind === 'hierarchical' ? 'Иерархич.' : kind === 'force' ? 'Силовая' : kind === 'circular' ? 'Круговая' : 'Ручная'}
-            </button>
-          ))}
+          {/* P4.4: auto layouts persist positions — hidden for viewers; the
+              manual toggle stays (viewers can rearrange locally, same as drag). */}
+          {(['hierarchical', 'force', 'circular', 'manual'] as const)
+            .filter((kind) => canWrite || kind === 'manual')
+            .map((kind) => (
+              <button key={kind} className="btn tiny ghost" disabled={layoutBusy} onClick={() => onLayout(kind)}>
+                {kind === 'hierarchical' ? 'Иерархич.' : kind === 'force' ? 'Силовая' : kind === 'circular' ? 'Круговая' : 'Ручная'}
+              </button>
+            ))}
           <span className="topo-divider" />
           <button className="btn tiny ghost" onClick={() => onExport('png')}>PNG</button>
           <button className="btn tiny ghost" onClick={() => onExport('svg')}>SVG</button>
           <button className="btn tiny ghost" onClick={() => onExport('json')}>JSON</button>
           <button className="btn tiny ghost" onClick={() => onExport('graphml')}>GraphML</button>
-          <button className="btn tiny" disabled={importing} onClick={() => fileRef.current?.click()}>
-            {importing ? 'Импорт…' : 'Импорт JSON'}
-          </button>
+          {canWrite && (
+            <button className="btn tiny" disabled={importing} onClick={() => fileRef.current?.click()}>
+              {importing ? 'Импорт…' : 'Импорт JSON'}
+            </button>
+          )}
           <input
             ref={fileRef}
             type="file"
