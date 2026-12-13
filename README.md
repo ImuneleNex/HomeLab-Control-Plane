@@ -111,7 +111,7 @@ AGENT_SERVER_URL=http://127.0.0.1:8080 AGENT_TOKEN=<token> npm run dev
 
 ```bash
 npm run typecheck   # tsc across all workspaces
-npm run test        # 118 tests: unit + integration + migrations + docker-compose
+npm run test        # 317 тестов (backend, vitest): unit + integration + миграции + docker-compose
 ```
 
 ### Repository structure
@@ -257,7 +257,7 @@ AGENT_SERVER_URL=http://127.0.0.1:8080 AGENT_TOKEN=<токен> npm run dev
 
 ```bash
 npm run typecheck   # tsc во всех workspace'ах
-npm run test        # 118 тестов: unit + integration + миграции + docker-compose
+npm run test        # 317 тестов (backend, vitest): unit + integration + миграции + docker-compose
 ```
 
 ## Структура репозитория

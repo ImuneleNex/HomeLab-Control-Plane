@@ -13,5 +13,9 @@ tmp/
 .idea/
 .DS_Store
 *.tsbuildinfo
+__pycache__/
+*.py[cod]
 # Local deployment notes contain real host credentials and agent tokens.
 DEPLOY-*.md
+# Local deploy helper embeds a plaintext password fallback — never commit it.
+tools_deploy.py

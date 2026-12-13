@@ -57,7 +57,10 @@ services:
     # group GID as a supplementary group so it can talk to the mounted socket.
     # Find yours with: stat -c '%g' /var/run/docker.sock
     group_add:
-      - "${DOCKER_GROUP_GID:?DOCKER_GROUP_GID is required (stat -c '%g' /var/run/docker.sock)}"
+      # GID of the host's docker group so the unprivileged backend can use the
+      # mounted read-only socket. Find yours with: stat -c '%g' /var/run/docker.sock
+      # (the deployed box documented in DEPLOY-192.168.1.67.md uses 989).
+      - "${DOCKER_GROUP_GID:-989}"
     depends_on:
       postgres:
         condition: service_healthy
