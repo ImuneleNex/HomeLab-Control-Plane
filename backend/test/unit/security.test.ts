@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { encryptSecret, decryptSecret, encryptJson, decryptJson } from '../../src/security/encryption.js';
-import { isBlockedTarget, assertSafeUrl } from '../../src/security/ssrf.js';
+import { isBlockedTarget, assertSafeUrl, assertSafeUrlShape } from '../../src/security/ssrf.js';
 import { hasPermission, PERMISSIONS } from '../../src/security/rbac.js';
 import { signAccessToken, verifyAccessToken } from '../../src/security/jwt.js';
 
@@ -45,11 +45,11 @@ describe('SSRF guard', () => {
     expect(isBlockedTarget('172.16.0.1').blocked).toBe(false);
   });
 
-  it('validates URLs', () => {
-    expect(assertSafeUrl('http://192.168.1.10:9100/metrics').ok).toBe(true);
-    expect(assertSafeUrl('http://169.254.169.254/latest').ok).toBe(false);
-    expect(assertSafeUrl('ftp://example.com').ok).toBe(false);
-    expect(assertSafeUrl('not-a-url').ok).toBe(false);
+  it('validates URLs', async () => {
+    expect((await assertSafeUrl('http://192.168.1.10:9100/metrics')).ok).toBe(true);
+    expect((await assertSafeUrl('http://169.254.169.254/latest')).ok).toBe(false);
+    expect((await assertSafeUrl('ftp://example.com')).ok).toBe(false);
+    expect((await assertSafeUrl('not-a-url')).ok).toBe(false);
   });
 
   // Regression: getaddrinfo/inet_aton accepts decimal, short, octal and hex
@@ -88,11 +88,11 @@ describe('SSRF guard', () => {
   });
 
   it('blocks literal bypasses in URLs', () => {
-    expect(assertSafeUrl('http://2130706433/').ok).toBe(false);
-    expect(assertSafeUrl('http://127.1:8080/x').ok).toBe(false);
-    expect(assertSafeUrl('http://[::ffff:127.0.0.1]/').ok).toBe(false);
-    expect(assertSafeUrl('http://0177.0.0.1/metrics').ok).toBe(false);
-    expect(assertSafeUrl('http://10.0.0.5:9100/metrics').ok).toBe(true);
+    expect(assertSafeUrlShape('http://2130706433/').ok).toBe(false);
+    expect(assertSafeUrlShape('http://127.1:8080/x').ok).toBe(false);
+    expect(assertSafeUrlShape('http://[::ffff:127.0.0.1]/').ok).toBe(false);
+    expect(assertSafeUrlShape('http://0177.0.0.1/metrics').ok).toBe(false);
+    expect(assertSafeUrlShape('http://10.0.0.5:9100/metrics').ok).toBe(true);
   });
 });
 

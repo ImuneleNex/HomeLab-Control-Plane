@@ -5,7 +5,7 @@ import { MetricsService } from '../monitoring/metrics.service.js';
 import { DevicesService, type DeviceRecord } from '../devices/devices.service.js';
 import { StorageService } from '../storage/storage.service.js';
 import { encryptSecret, decryptSecret } from '../../security/encryption.js';
-import { assertSafeUrl } from '../../security/ssrf.js';
+import { assertSafeUrl, assertSafeUrlShape } from '../../security/ssrf.js';
 import { logger } from '../../logger.js';
 
 export type AlertSeverity = 'info' | 'warning' | 'critical';
@@ -673,7 +673,7 @@ export class AlertsService {
     }
     if (channel.type === 'webhook') {
       const url = String(channel.config['url'] ?? '');
-      const check = assertSafeUrl(url);
+      const check = await assertSafeUrl(url);
       if (!check.ok) throw new Error(`unsafe webhook url: ${check.reason}`);
       // P2.16: same hard timeout for webhooks — a dead receiver is recorded as
       // 'failed' instead of blocking alert evaluation forever.
@@ -725,7 +725,7 @@ function validateChannel(channel: ChannelInput): void {
   }
   if (channel.type === 'webhook') {
     const url = String(channel.config['url'] ?? '');
-    const check = assertSafeUrl(url);
+    const check = assertSafeUrlShape(url);
     if (!check.ok) throw Object.assign(new Error(`invalid webhook url: ${check.reason}`), { statusCode: 400 });
   }
 }

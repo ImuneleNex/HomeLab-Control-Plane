@@ -36,7 +36,7 @@ export function parsePrometheusText(text: string): ParsedSeries[] {
 
 /** Fetch and parse a node_exporter endpoint. */
 export async function scrapeNodeExporter(url: string, timeoutMs = 5000): Promise<ParsedSeries[]> {
-  const check = assertSafeUrl(url);
+  const check = await assertSafeUrl(url);
   if (!check.ok) throw new Error(`unsafe scrape target: ${check.reason}`);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);

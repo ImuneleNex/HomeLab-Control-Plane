@@ -538,7 +538,7 @@ export class AutomationService {
       }
       case 'webhook': {
         const url = String(action.url ?? '');
-        const check = assertSafeUrl(url);
+        const check = await assertSafeUrl(url);
         if (!check.ok) throw new Error(`unsafe webhook url: ${check.reason}`);
         const payload = action.payload ?? { message: automation.name };
         const res = await fetch(url, {

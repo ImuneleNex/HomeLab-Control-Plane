@@ -78,7 +78,7 @@ export class MonitoringScheduler {
       if (host.hostType !== 'node_exporter') continue;
       try {
         const url = host.agentUrl || `http://${host.address}:9100/metrics`;
-        const check = assertSafeUrl(url);
+        const check = await assertSafeUrl(url);
         if (!check.ok) throw new Error(`unsafe target: ${check.reason}`);
         const series: ParsedSeries[] = await scrapeNodeExporter(url);
         const prev = this.prevCounters.get(host.id) ?? {};

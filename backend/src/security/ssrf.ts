@@ -1,4 +1,5 @@
 import { isIP } from 'node:net';
+import { lookup as dnsLookup } from 'node:dns/promises';
 
 /**
  * SSRF guard for outbound connections initiated by the server
@@ -135,8 +136,11 @@ function checkIp(ip: string): { blocked: boolean; reason?: string } {
   return { blocked: false };
 }
 
-/** Validate a URL for scraping (node_exporter / webhooks). */
-export function assertSafeUrl(raw: string): { ok: true } | { ok: false; reason: string } {
+/** Sync subset of the URL guard: scheme + IP-literal checks, no DNS round trip.
+ *  Storage-time validation (webhook/channel URLs at rest) uses this; delivery
+ *  paths use the async `assertSafeUrl` below which ALSO resolves hostnames
+ *  (DNS-rebinding / TOCTOU hardening). */
+export function assertSafeUrlShape(raw: string): { ok: true } | { ok: false; reason: string } {
   let url: URL;
   try {
     url = new URL(raw);
@@ -146,7 +150,34 @@ export function assertSafeUrl(raw: string): { ok: true } | { ok: false; reason: 
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     return { ok: false, reason: 'protocol must be http/https' };
   }
-  const r = isBlockedTarget(url.hostname);
-  if (r.blocked) return { ok: false, reason: r.reason ?? 'blocked target' };
+  const fast = isBlockedTarget(url.hostname);
+  if (fast.blocked) return { ok: false, reason: fast.reason ?? 'blocked target' };
+  return { ok: true };
+}
+
+/** Validate a URL for scraping (node_exporter / webhooks) — async, resolves hostnames (fail-closed). */
+export async function assertSafeUrl(raw: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const shape = assertSafeUrlShape(raw);
+  if (!shape.ok) return shape;
+  const hostname = new URL(raw).hostname;
+  // Hostname that is not an IP literal: resolve it NOW and evaluate every
+  // address the resolver returns (DNS-rebinding / TOCTOU hardening). A name
+  // that resolves to a blocked address, or that fails to resolve at all, is
+  // rejected — fail closed, so a transient DNS outage never reopens the hole
+  // the literal checks above just closed.
+  if (isIP(hostname) === 0 && hostname !== 'localhost' && !hostname.endsWith('.localhost')) {
+    try {
+      const addrs = await dnsLookup(hostname, { all: true, verbatim: true });
+      if (addrs.length === 0) return { ok: false, reason: 'host resolved to no addresses' };
+      for (const a of addrs) {
+        const r = isBlockedTarget(a.address);
+        if (r.blocked) {
+          return { ok: false, reason: `resolved ${a.family === 6 ? 'IPv6' : 'IPv4'} ${a.address}: ${r.reason ?? 'blocked target'}` };
+        }
+      }
+    } catch {
+      return { ok: false, reason: 'DNS resolution failed (fail-closed)' };
+    }
+  }
   return { ok: true };
 }
