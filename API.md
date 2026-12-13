@@ -209,7 +209,7 @@ laptop | smartphone | printer | ap | iot | camera | vm | unknown`. Тип реб
 | POST | `/api/automations` | automation:manage | `{name, description?, trigger, condition?, actions[], enabled?, maxExecutionsPerHour?, cooldownSeconds?}` |
 | PUT | `/api/automations/:id` | automation:manage | обновление |
 | DELETE | `/api/automations/:id` | automation:manage | `{ok}` |
-| GET | `/api/automations/runs?automationId=&limit=` | automation:read | `{runs}` |
+| GET | `/api/automations/runs?automationId=&limit=` | automation:read | `{runs}`; каждый run — `{id, automationId, automationName, triggeredAt, conditionMet, status ('completed'\|'failed'\|'skipped'), result, error}` (P4.3: имя сценария подтягивается JOIN'ом) |
 | POST | `/api/automations/:id/test` | automation:manage | dry-run: валидация структуры + оценка условия по живым данным без выполнения действий (`{ok, conditionMet, message}`) |
 
 Типы действий: `notify`, `create_alert`, `docker_restart`, `docker_start`,

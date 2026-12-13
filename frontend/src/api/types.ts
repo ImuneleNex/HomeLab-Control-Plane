@@ -471,7 +471,8 @@ export interface Automation {
 export interface AutomationRun {
   id: number;
   automationId: number;
-  status: 'success' | 'failed' | 'skipped';
+  automationName: string;
+  status: 'completed' | 'failed' | 'skipped';
   error: string;
   startedAt: string;
   finishedAt: string | null;

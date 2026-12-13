@@ -28,6 +28,8 @@ export interface AutomationRecord {
 export interface AutomationRunRecord {
   id: number;
   automationId: number;
+  /** Scenario name joined from automations (P4.3). */
+  automationName: string;
   triggeredAt: string;
   conditionMet: boolean;
   status: 'completed' | 'failed' | 'skipped';
@@ -183,16 +185,24 @@ export class AutomationService {
   async runs(automationId?: number, limit = 50): Promise<AutomationRunRecord[]> {
     const rows = automationId
       ? await this.db.query<Record<string, unknown>>(
-          'SELECT id, automation_id, triggered_at, condition_met, status, result, error FROM automation_runs WHERE automation_id = ? ORDER BY id DESC LIMIT ?',
+          `SELECT r.id, r.automation_id, a.name AS automation_name, r.triggered_at, r.condition_met, r.status, r.result, r.error
+           FROM automation_runs r
+           LEFT JOIN automations a ON a.id = r.automation_id
+           WHERE r.automation_id = ? ORDER BY r.id DESC LIMIT ?`,
           [automationId, limit],
         )
       : await this.db.query<Record<string, unknown>>(
-          'SELECT id, automation_id, triggered_at, condition_met, status, result, error FROM automation_runs ORDER BY id DESC LIMIT ?',
+          `SELECT r.id, r.automation_id, a.name AS automation_name, r.triggered_at, r.condition_met, r.status, r.result, r.error
+           FROM automation_runs r
+           LEFT JOIN automations a ON a.id = r.automation_id
+           ORDER BY r.id DESC LIMIT ?`,
           [limit],
         );
     return rows.map((r) => ({
       id: Number(r.id),
       automationId: Number(r.automation_id),
+      // P4.3: the scenario name rides along (empty when the automation was deleted).
+      automationName: String(r.automation_name ?? ''),
       triggeredAt: String(r.triggered_at),
       conditionMet: Boolean(r.condition_met),
       status: (r.status as AutomationRunRecord['status']) ?? 'completed',

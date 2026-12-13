@@ -187,6 +187,41 @@ describe('automation API', () => {
     }
   });
 
+  it('returns the automation name on run records (P4.3)', async () => {
+    const created = await t.app.inject({
+      method: 'POST',
+      url: '/api/automations',
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+      payload: {
+        name: 'Named scenario',
+        trigger: { type: 'interval', intervalSeconds: 60 },
+        actions: [{ type: 'create_alert', message: 'tick' }],
+        enabled: true,
+        cooldownSeconds: 0,
+      },
+    });
+    expect(created.statusCode).toBe(201);
+    const id = (JSON.parse(created.body) as { automation: { id: number } }).automation.id;
+
+    // Trigger one real run through the engine (persists an automation_runs row).
+    const svc = (t.app as any).ctx.automation as AutomationService;
+    const engine = svc as unknown as { runIntervalAutomations: () => Promise<void> };
+    await engine.runIntervalAutomations();
+
+    const runs = await t.app.inject({
+      method: 'GET',
+      url: `/api/automations/runs?automationId=${id}`,
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    const runList = (JSON.parse(runs.body) as {
+      runs: Array<{ automationId: number; automationName: string; status: string }>;
+    }).runs;
+    expect(runList.length).toBeGreaterThanOrEqual(1);
+    // The UI shows this name in the «Последние запуски» table instead of a bare id.
+    expect(runList[0]!.automationName).toBe('Named scenario');
+    expect(runList[0]!.automationId).toBe(id);
+  });
+
   it('dry-runs a metric automation without executing actions (P2.7)', async () => {
     const metrics = (t.app as any).ctx.metrics as MetricsService;
     await metrics.ingest(1, [{ name: 'cpu.usage_percent', value: 5, unit: '%' }]);

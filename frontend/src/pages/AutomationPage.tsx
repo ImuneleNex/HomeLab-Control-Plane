@@ -123,10 +123,10 @@ export function AutomationPage() {
               {runs.runs.map((r) => (
                 <tr key={r.id}>
                   <td className="mono small">{r.automationId}</td>
-                  <td className="small">{r.automationId}</td>
+                  <td className="small">{r.automationName || `#${r.automationId}`}</td>
                   <td>
-                    <span className={`badge ${r.status === 'success' ? 'green' : r.status === 'failed' ? 'red' : 'yellow'}`}>
-                      {r.status === 'success' ? 'успех' : r.status === 'failed' ? 'ошибка' : 'пропущен'}
+                    <span className={`badge ${r.status === 'completed' ? 'green' : r.status === 'failed' ? 'red' : 'yellow'}`}>
+                      {r.status === 'completed' ? 'успех' : r.status === 'failed' ? 'ошибка' : 'пропущен'}
                     </span>
                   </td>
                   <td className="small muted">{r.error || '—'}</td>
