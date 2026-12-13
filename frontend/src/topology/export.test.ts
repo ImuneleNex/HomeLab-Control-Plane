@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseTopologyImport, serializeTopologyJson, buildSvg } from './export';
+import { parseTopologyImport, serializeTopologyJson, buildSvg, buildGraphML } from './export';
 import type { TopologyNode, TopologyEdge, TopologyGroup } from '../api/types';
 
 const bundle = {
@@ -118,5 +118,40 @@ describe('buildSvg bounds (P3-1)', () => {
     const svg = buildSvg([], [], 1600, 1000);
     expect(svg).toContain('<svg');
     expect(svg).not.toContain('<g transform="translate');
+  });
+});
+
+describe('edge labels in exports (P4.2)', () => {
+  const nodes = [
+    { id: 'a', position: { x: 0, y: 0 }, data: { label: 'a' } },
+    { id: 'b', position: { x: 500, y: 0 }, data: { label: 'b' } },
+  ];
+
+  it('renders a React Flow edge label (stored on e.label) into the SVG', () => {
+    // React Flow keeps the label on the edge top-level, not inside data — the
+    // exporter used to read only data.label and drop every label silently.
+    const edges = [{ id: 'e1', source: 'a', target: 'b', label: 'uplink' }];
+    const svg = buildSvg(nodes as never, edges as never, 1600, 1000);
+    expect(svg).toContain('uplink');
+  });
+
+  it('keeps emitting data.label edges for legacy callers', () => {
+    const edges = [{ id: 'e1', source: 'a', target: 'b', data: { label: 'mgmt' } }];
+    const svg = buildSvg(nodes as never, edges as never, 1600, 1000);
+    expect(svg).toContain('mgmt');
+  });
+
+  it('writes node coordinates (<y:Geometry>) and edge labels into GraphML', () => {
+    const gmlNodes = [
+      { id: 'n1', position: { x: 12.4, y: 33.6 }, data: { label: 'router' } },
+      { id: 'n2', position: { x: 300, y: 100 }, data: { label: 'nas' } },
+    ];
+    const gmlEdges = [{ id: 'e1', source: 'n1', target: 'n2', label: 'mgmt', data: { kind: 'logical', speedMbps: 1000 } }];
+    const graphml = buildGraphML(gmlNodes as never, gmlEdges as never);
+    expect(graphml).toContain('y:Geometry');
+    expect(graphml).toContain('x="12.0"');
+    expect(graphml).toContain('y="34.0"');
+    expect(graphml).toContain('<data key="elabel">mgmt</data>');
+    expect(graphml).toContain('<data key="speed">1000</data>');
   });
 });

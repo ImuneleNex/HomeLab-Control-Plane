@@ -211,7 +211,9 @@ export function buildSvg(
     const my = (sy + ty) / 2;
     const d = `M ${sx} ${sy} Q ${mx} ${Math.min(sy, ty) - 40} ${tx} ${ty}`;
     edgePath.push(`<path d="${d}" fill="none" stroke="#8b949e" stroke-width="2" />`);
-    const label = (e.data?.label as string) || '';
+    // P4.2: React Flow stores the label on the edge top-level (`e.label`),
+    // not inside `data` — read both so no SVG export silently drops labels.
+    const label = String(e.label ?? (e.data?.label as string) ?? '') || '';
     if (label) {
       edgePath.push(
         `<text x="${mx}" y="${my - 12}" fill="#8b949e" font-size="10" text-anchor="middle">${xml(label)}</text>`,
@@ -249,9 +251,12 @@ export function buildSvg(
 export function buildGraphML(nodes: Node[], edges: Edge[]): string {
   const lines: string[] = [];
   lines.push('<?xml version="1.0" encoding="UTF-8"?>');
-  lines.push('<graphml xmlns="http://graphml.graphdrawing.org/xmlns" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://graphml.graphdrawing.org/xmlns http://graphml.graphdrawing.org/xmlns/1.0/graphml.xsd">');
+  lines.push('<graphml xmlns="http://graphml.graphdrawing.org/xmlns" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:y="http://www.yworks.com/xml/graphml" xsi:schemaLocation="http://graphml.graphdrawing.org/xmlns http://graphml.graphdrawing.org/xmlns/1.0/graphml.xsd">');
   lines.push('  <key id="label" for="node" attr.name="label" attr.type="string"/>');
   lines.push('  <key id="type" for="node" attr.name="type" attr.type="string"/>');
+  // P4.2: node coordinates so the layout survives export→open in yEd/networkx.
+  lines.push('  <key id="geometry" for="node" yfiles.type="nodegraphics"/>');
+  lines.push('  <key id="elabel" for="edge" attr.name="label" attr.type="string"/>');
   lines.push('  <key id="kind" for="edge" attr.name="kind" attr.type="string"/>');
   lines.push('  <key id="speed" for="edge" attr.name="speed_mbps" attr.type="int"/>');
   lines.push('  <graph id="topology" edgedefault="undirected">');
@@ -260,11 +265,18 @@ export function buildGraphML(nodes: Node[], edges: Edge[]): string {
     lines.push(`    <node id="${xml(n.id)}">`);
     lines.push(`      <data key="label">${xml(data?.label ?? n.id)}</data>`);
     lines.push(`      <data key="type">${xml(data?.nodeType ?? 'unknown')}</data>`);
+    const x = Math.round(n.position.x);
+    const y = Math.round(n.position.y);
+    lines.push(
+      `      <data key="geometry"><y:ShapeNode><y:Geometry height="64.0" width="160.0" x="${x}.0" y="${y}.0"/></y:ShapeNode></data>`,
+    );
     lines.push('    </node>');
   }
   for (const e of edges) {
     const data = e.data as { kind?: string; speedMbps?: number | null };
+    const label = String(e.label ?? (e.data?.label as string) ?? '') || '';
     lines.push(`    <edge source="${xml(e.source)}" target="${xml(e.target)}">`);
+    if (label) lines.push(`      <data key="elabel">${xml(label)}</data>`);
     lines.push(`      <data key="kind">${xml(data?.kind ?? 'manual')}</data>`);
     if (data?.speedMbps != null) {
       lines.push(`      <data key="speed">${data.speedMbps}</data>`);
