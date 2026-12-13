@@ -193,6 +193,7 @@ export const api = {
 
   // topology
   topology: () => request<TopologySnapshot>('/api/topology'),
+  syncTopology: () => request<{ synced: boolean; created: number }>('/api/topology/sync', { method: 'POST' }),
   topologyNodeDetail: (id: number) => request<NodeDetail>(`/api/topology/nodes/${id}`),
   createTopologyNode: (n: { deviceId?: number | null; label: string; nodeType?: string; x?: number; y?: number; color?: string }) =>
     request<{ node: TopologyNode }>('/api/topology/nodes', { method: 'POST', body: n }),

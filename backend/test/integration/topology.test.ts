@@ -27,9 +27,21 @@ describe('topology API', () => {
     return (JSON.parse(res.body) as { device: { id: number } }).device.id;
   }
 
+  /** P3.2: device→node reconciliation is an explicit POST, not a side-effect of GET. */
+  async function syncTopology() {
+    const res = await t.app.inject({
+      method: 'POST',
+      url: '/api/topology/sync',
+      headers: headers(),
+    });
+    expect(res.statusCode).toBe(200);
+    return (JSON.parse(res.body) as { synced: boolean; created: number }).created;
+  }
+
   it('returns an enriched snapshot with device info after sync', async () => {
     await createDevice('192.168.1.10', 'nas-01', 'nas');
     await createDevice('192.168.1.1', 'router-01', 'router');
+    await syncTopology();
 
     const res = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     expect(res.statusCode).toBe(200);
@@ -45,12 +57,44 @@ describe('topology API', () => {
     expect(body.subnets.some((s) => s.subnet === '192.168.1.0/24')).toBe(true);
   });
 
+  it('P3.2: GET /api/topology is read-only — a fresh device appears only after an explicit sync', async () => {
+    const devId = await createDevice('192.168.9.7', 'p32-host', 'server');
+
+    // GET alone must NOT create a topology node (no writes on reads).
+    const before = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const beforeBody = JSON.parse(before.body) as { nodes: Array<{ deviceId: number | null }> };
+    expect(before.statusCode).toBe(200);
+    expect(beforeBody.nodes.some((n) => n.deviceId === devId)).toBe(false);
+
+    // Explicit sync reconciles device → node.
+    const synced = await syncTopology();
+    expect(synced).toBeGreaterThanOrEqual(1);
+    const after = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    const afterBody = JSON.parse(after.body) as { nodes: Array<{ deviceId: number | null }> };
+    expect(afterBody.nodes.some((n) => n.deviceId === devId)).toBe(true);
+
+    // Second sync is a no-op (no new nodes).
+    expect(await syncTopology()).toBe(0);
+  });
+
+  it('P3.2: POST /api/topology/sync requires write permission', async () => {
+    const { registerUser } = await import('../helpers/testApp.js');
+    const viewer = await registerUser(t.app, 'p32_viewer', 'viewer');
+    const res = await t.app.inject({
+      method: 'POST',
+      url: '/api/topology/sync',
+      headers: { authorization: `Bearer ${viewer.accessToken}` },
+    });
+    expect(res.statusCode).toBe(403);
+  });
+
   it('returns node detail with metrics for a device-backed node (P1-1)', async () => {
     // The device and the managed host are intentionally DIFFERENT ids — the
     // metrics must be resolved via managed_hosts.address == devices.ip, not
     // via id equality (that was the original bug).
     const devId = await createDevice('192.168.2.1', 'metric-host', 'server');
     const otherDevId = await createDevice('192.168.2.2', 'no-metrics-host', 'server');
+    await syncTopology();
     const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number; deviceId: number | null }> };
     const node = nodes.find((n) => n.deviceId === devId)!;
@@ -157,6 +201,7 @@ describe('topology API', () => {
 
   it('propagates a topology node type change to the device (devices tab stays consistent)', async () => {
     const devId = await createDevice('192.168.3.10', 'fw-01', 'server');
+    await syncTopology();
     const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number; deviceId: number | null }> };
     const node = nodes.find((n) => n.deviceId === devId)!;
@@ -186,6 +231,7 @@ describe('topology API', () => {
     expect(device.typeConfidence).toBe(1);
 
     // A follow-up syncFromDevices must NOT revert the manual type back.
+    await syncTopology();
     const resync = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     expect(resync.statusCode).toBe(200);
     const resyncBody = JSON.parse(resync.body) as {
@@ -196,6 +242,7 @@ describe('topology API', () => {
 
   it('propagates a device type change (Devices tab) back to the topology node', async () => {
     const devId = await createDevice('192.168.4.10', 'tv-living', 'tv');
+    await syncTopology();
     const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number; deviceId: number | null }> };
     const node = nodes.find((n) => n.deviceId === devId)!;
@@ -210,7 +257,8 @@ describe('topology API', () => {
     });
     expect(res.statusCode).toBe(200);
 
-    // The topology node must reflect the new type after a sync (GET /api/topology).
+    // The topology node must reflect the new type after an explicit sync.
+    await syncTopology();
     const resync = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     expect(resync.statusCode).toBe(200);
     const resyncBody = JSON.parse(resync.body) as { nodes: Array<{ id: number; nodeType: string }> };
@@ -219,6 +267,7 @@ describe('topology API', () => {
 
   it('lets a Devices-tab change override a previously manual topology node type', async () => {
     const devId = await createDevice('192.168.4.20', 'fw-02', 'server');
+    await syncTopology();
     const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number; deviceId: number | null }> };
     const node = nodes.find((n) => n.deviceId === devId)!;
@@ -240,6 +289,7 @@ describe('topology API', () => {
     });
     expect(res.statusCode).toBe(200);
 
+    await syncTopology();
     const resync = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     const resyncBody = JSON.parse(resync.body) as { nodes: Array<{ id: number; nodeType: string }> };
     expect(resyncBody.nodes.find((n) => n.id === node.id)!.nodeType).toBe('nas');
@@ -463,7 +513,7 @@ describe('topology API', () => {
 
   it('hides device-backed nodes instead of resurrecting them (P2-2)', async () => {
     const devId = await createDevice('10.9.9.9', 'hide-me', 'server');
-    await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    await syncTopology();
     const snap = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     const { nodes } = JSON.parse(snap.body) as { nodes: Array<{ id: number; deviceId: number | null }> };
     const node = nodes.find((n) => n.deviceId === devId)!;
@@ -477,7 +527,8 @@ describe('topology API', () => {
     const delBody = JSON.parse(del.body) as { hidden: boolean };
     expect(delBody.hidden).toBe(true);
 
-    // The node must not come back after a sync (GET /api/topology re-syncs).
+    // The node must not come back after a sync (syncFromDevices skips hidden).
+    await syncTopology();
     const after = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     const afterBody = JSON.parse(after.body) as { nodes: Array<{ deviceId: number | null }> };
     expect(afterBody.nodes.some((n) => n.deviceId === devId)).toBe(false);
@@ -585,7 +636,7 @@ describe('topology API', () => {
 
   it('keeps a device-backed node after the device is deleted until removed explicitly (P2.8)', async () => {
     const devId = await createDevice('10.0.0.5', 'temp-host', 'server');
-    await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
+    await syncTopology();
 
     // Delete the device: its node must SURVIVE (no silent orphan cleanup),
     // with device: null — migration 006 even nulls device_id via the FK

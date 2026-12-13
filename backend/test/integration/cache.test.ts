@@ -87,6 +87,10 @@ describe('response cache invalidation (P3.4)', () => {
     await createDevice('192.168.70.1', 'seed-device');
     expect(topologyCache()).toBeUndefined();
 
+    // P3.2: reconcile the new device into a node explicitly — GET is read-only.
+    const sync = await t.app.inject({ method: 'POST', url: '/api/topology/sync', headers: headers() });
+    expect(sync.statusCode).toBe(200);
+
     const fresh = await t.app.inject({ method: 'GET', url: '/api/topology', headers: headers() });
     const body = JSON.parse(fresh.body) as { nodes: Array<{ device: { ip: string } | null }> };
     expect(body.nodes.some((n) => n.device?.ip === '192.168.70.1')).toBe(true);

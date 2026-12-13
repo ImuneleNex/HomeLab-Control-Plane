@@ -470,7 +470,12 @@ function TopologyInner() {
                 window.clearInterval(timer);
                 setDiscovering(false);
                 toast.ok(`Связи обновлены: LLDP ${job.lldp}, MAC ${job.mac}, создано ${job.created}`);
-                void run().catch(() => {});
+                // P3.2: link discovery can surface new devices — reconcile them
+                // into nodes immediately, then refresh the snapshot.
+                void api
+                  .syncTopology()
+                  .catch(() => {})
+                  .finally(() => void run().catch(() => {}));
               } else if (job.status === 'error') {
                 window.clearInterval(timer);
                 setDiscovering(false);

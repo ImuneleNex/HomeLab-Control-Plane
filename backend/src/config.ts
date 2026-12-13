@@ -59,6 +59,8 @@ const EnvSchema = z
     AUDIT_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(90),
 
     ALERT_EVALUATION_INTERVAL_MS: z.coerce.number().int().min(1000).default(15000),
+    /** P3.2: how often the topology re-syncs device→node inventory in the background (GET is read-only). */
+    TOPOLOGY_SYNC_INTERVAL_MS: z.coerce.number().int().min(1000).default(30000),
     TELEGRAM_BOT_TOKEN: z.string().default(''),
     TELEGRAM_CHAT_ID: z.string().default(''),
 

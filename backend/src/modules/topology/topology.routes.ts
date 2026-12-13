@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { EdgeConflictError, TopologyService, type TopologySnapshot } from './topology.service.js';
+import { EdgeConflictError, type TopologySnapshot } from './topology.service.js';
 import { auditRequest } from '../../plugins/auth.js';
 import { getConfig } from '../../config.js';
 import { logger } from '../../logger.js';
@@ -176,7 +176,7 @@ const updateGroupSchema = z.object({
 });
 
 export async function topologyRoutes(app: FastifyInstance): Promise<void> {
-  const topology = new TopologyService(app.db, app.ctx.events);
+  const topology = app.ctx.topology;
   // P2.14: SNMP settings come from the validated config, never process.env.
   const snmpOptions = () => {
     const community = getConfig().SNMP_COMMUNITY;
@@ -193,12 +193,21 @@ export async function topologyRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/topology', { preHandler: app.requirePerm('topology:read') }, async (request, reply) => {
     const cached = app.ctx.cache.get<TopologySnapshot>(CACHE_KEYS.topology);
     if (cached) return reply.send(cached);
-    await topology.syncFromDevices();
+    // P3.2: reads are read-only — no syncFromDevices() writes here. Fresh
+    // devices show up via the background sync loop and the explicit
+    // POST /api/topology/sync below; the short TTL bounds staleness in between.
     const snapshot = await topology.getSnapshot();
-    // TTL bounds staleness for changes arriving outside these routes (device
-    // discovery, agent ingest) — the dashboard polls more often than the TTL.
     app.ctx.cache.set(CACHE_KEYS.topology, snapshot, CACHE_TTL.topologyMs);
     return reply.send(snapshot);
+  });
+
+  // P3.2: explicit, on-demand device→node reconciliation (e.g. right after a
+  // discovery scan). Returns the number of topology nodes created.
+  app.post('/api/topology/sync', { preHandler: app.requirePerm('topology:write') }, async (request, reply) => {
+    const created = await topology.syncFromDevices();
+    invalidateTopology();
+    await auditRequest(app, request, 'topology.sync', 'topology');
+    return reply.send({ synced: true, created: created.length });
   });
 
   // ---------- nodes ----------

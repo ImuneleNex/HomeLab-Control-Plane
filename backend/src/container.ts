@@ -9,8 +9,9 @@ import { MonitoringScheduler } from './modules/monitoring/scheduler.js';
 import { StorageService } from './modules/storage/storage.service.js';
 import { AlertsService } from './modules/alerts/alerts.service.js';
 import { AutomationService } from './modules/automation/automation.service.js';
+import { TopologyService } from './modules/topology/topology.service.js';
 import type { Container } from './types.js';
-import { ResponseCache } from './cache/responseCache.js';
+import { ResponseCache, CACHE_KEYS } from './cache/responseCache.js';
 import { getConfig } from './config.js';
 import { logger } from './logger.js';
 
@@ -27,6 +28,7 @@ export async function buildContainer(db: Db, bus: EventBus): Promise<Container> 
   const storage = new StorageService(db);
   const alerts = new AlertsService(db, events, metrics, devices, storage);
   const automation = new AutomationService(db, bus, events, metrics, devices, storage, alerts);
+  const topology = new TopologyService(db, events);
   const watchdog = new DeviceWatchdog(db, events);
   const scheduler = new MonitoringScheduler(db, events, managedHosts, metrics);
 
@@ -46,6 +48,7 @@ export async function buildContainer(db: Db, bus: EventBus): Promise<Container> 
     storage,
     alerts,
     automation,
+    topology,
     watchdog,
     scheduler,
     stop,
@@ -73,6 +76,21 @@ export async function buildContainer(db: Db, bus: EventBus): Promise<Container> 
         .catch((err) => logger.error(err, 'alert evaluation failed'));
       // P2.3: the evaluation interval comes from config, not a hardcoded 15 s.
     }, cfg.ALERT_EVALUATION_INTERVAL_MS),
+  );
+
+  // P3.2: the topology reads are read-only — this background loop keeps the
+  // device→node inventory reconciled instead of doing it inside GET. A newly
+  // discovered device appears on the map within TOPOLOGY_SYNC_INTERVAL_MS; the
+  // short TTL cache bounds staleness in between.
+  timers.push(
+    setInterval(() => {
+      void topology
+        .syncFromDevices()
+        .then((created) => {
+          if (created.length > 0) cache.invalidate(CACHE_KEYS.topology);
+        })
+        .catch((err) => logger.error(err, 'topology sync failed'));
+    }, cfg.TOPOLOGY_SYNC_INTERVAL_MS),
   );
 
   async function stop(): Promise<void> {

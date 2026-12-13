@@ -15,7 +15,8 @@ describe('response compression (P3.3)', () => {
     t = await createTestApp();
     admin = await loginAsAdmin(t.app);
     // Seed 40 devices so GET /api/topology returns a payload far above the
-    // 1 KB compression threshold (it auto-syncs devices into nodes).
+    // 1 KB compression threshold. P3.2: GET is read-only, so the devices are
+    // reconciled into nodes once via the explicit sync endpoint.
     const now = new Date().toISOString();
     for (let i = 1; i <= 40; i++) {
       await t.db.execute(
@@ -24,6 +25,13 @@ describe('response compression (P3.3)', () => {
         [`dev-${i}`, `10.60.0.${i}`, `dev-${i}`, 'TestVendor', now, now],
       );
     }
+    const sync = await t.app.inject({
+      method: 'POST',
+      url: '/api/topology/sync',
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    expect(sync.statusCode).toBe(200);
+    expect((JSON.parse(sync.body) as { created: number }).created).toBe(40);
   });
 
   afterAll(async () => {

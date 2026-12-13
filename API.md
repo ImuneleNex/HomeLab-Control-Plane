@@ -91,8 +91,9 @@
 
 | Метод | Путь | Описание |
 |---|---|---|
-| GET | `/api/topology` | снапшот `{nodes, edges, groups, subnets, updatedAt}` (синхронизирует узлы с устройствами) |
+| GET | `/api/topology` | снапшот `{nodes, edges, groups, subnets, updatedAt}` — только чтение, без записи (P3.2); устройство→узел синхронизируются фоном и явным `POST /api/topology/sync` |
 | GET | `/api/topology/nodes/:id` | детали узла: `{node, interfaces, connections, history, metrics}` (метрики — только для узлов с устройством) |
+| POST | `/api/topology/sync` | синхронизация устройство→узел по требованию (после discovery-скана) → `{synced, created}` (P3.2) |
 | POST | `/api/topology/nodes` | создать узел `{deviceId?, label, nodeType?, x?, y?, color?}` → 201 `{node}`; `nodeType` — enum: 16 категорий устройств (`router`…`unknown`) + `device` (дефолт ручных узлов), иначе 400 (P2.31) |
 | PUT | `/api/topology/nodes/:id` | обновить `{label?, nodeType?, x?, y?, color?}` → `{node}`; `nodeType` — тот же enum |
 | DELETE | `/api/topology/nodes/:id` | удалить узел и связанные рёбра → `{ok}` |
