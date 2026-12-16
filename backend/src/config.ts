@@ -22,9 +22,14 @@ const EnvSchema = z
 
     REDIS_URL: z.string().optional(),
 
-    JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters'),
+    JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters'),
     JWT_ACCESS_TTL: z.coerce.number().int().default(900),
     JWT_REFRESH_TTL: z.coerce.number().int().default(2592000),
+    // Refresh cookie Secure attribute: 'auto' marks it Secure when the request
+    // is HTTPS (directly or via a trusted proxy's X-Forwarded-Proto). Set
+    // 'true' when TLS terminates in front of an untrusted hop, or 'false'
+    // only for local plain-HTTP development.
+    COOKIE_SECURE: z.enum(['auto', 'true', 'false']).default('auto'),
     // Required in every environment — there is no safe default for a master
     // encryption key (P1.6).
     ENCRYPTION_KEY: z
@@ -64,6 +69,8 @@ const EnvSchema = z
     TELEGRAM_BOT_TOKEN: z.string().default(''),
     TELEGRAM_CHAT_ID: z.string().default(''),
 
+    // Docker API endpoint for the local engine: a unix socket path, or an
+    // http(s) URL such as the compose docker-socket-proxy sidecar.
     DOCKER_SOCKET_PATH: z.string().default('/var/run/docker.sock'),
   })
   .superRefine((data, ctx) => {

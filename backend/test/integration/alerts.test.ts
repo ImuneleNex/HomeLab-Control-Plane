@@ -1,5 +1,7 @@
-import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest';
-import { createTestApp, ensureManagedHost, loginAsAdmin, type TestApp, type TestUser } from '../helpers/testApp.js';
+import { describe, expect, it, beforeAll, afterAll } from 'vitest';
+import http from 'node:http';
+import os from 'node:os';
+import { createTestApp, ensureManagedHost, loginAsAdmin, registerUser, type TestApp, type TestUser } from '../helpers/testApp.js';
 import { nullSafeEq } from '../../src/db/index.js';
 import type { AlertsService } from '../../src/modules/alerts/alerts.service.js';
 import type { MetricsService } from '../../src/modules/monitoring/metrics.service.js';
@@ -75,6 +77,47 @@ describe('alerts API', () => {
       payload: { name: 'Bad', type: 'webhook', config: { url: 'http://169.254.169.254/latest' } },
     });
     expect(res.statusCode).toBe(400);
+  });
+
+  it('masks channel secrets for read-only roles only', async () => {
+    const viewer = await registerUser(t.app, 'alert-viewer', 'viewer');
+    const op = await registerUser(t.app, 'alert-operator', 'operator');
+
+    const tg = await t.app.inject({
+      method: 'POST',
+      url: '/api/alerts/channels',
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+      payload: { name: 'Ops telegram', type: 'telegram', config: { chatId: '-100123', botToken: '123456:secret' } },
+    });
+    expect(tg.statusCode).toBe(201);
+
+    const viewerRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/alerts/channels',
+      headers: { authorization: `Bearer ${viewer.accessToken}` },
+    });
+    expect(viewerRes.statusCode).toBe(200);
+    const viewed = (JSON.parse(viewerRes.body) as {
+      channels: Array<{ name: string; config: Record<string, unknown> }>;
+    }).channels;
+    const hook = viewed.find((c) => c.name === 'Ops webhook')!;
+    expect(hook.config['url']).toBe('***');
+    const telegram = viewed.find((c) => c.name === 'Ops telegram')!;
+    expect(telegram.config['botToken']).toBe('***');
+    expect(telegram.config['chatId']).toBe('-100123');
+
+    // Operators hold alerts:manage, so they still receive the real config.
+    const opRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/alerts/channels',
+      headers: { authorization: `Bearer ${op.accessToken}` },
+    });
+    expect(opRes.statusCode).toBe(200);
+    const opsViewed = (JSON.parse(opRes.body) as {
+      channels: Array<{ name: string; config: Record<string, unknown> }>;
+    }).channels;
+    expect(opsViewed.find((c) => c.name === 'Ops webhook')!.config['url']).toBe('http://10.0.0.9:9000/hook');
+    expect(opsViewed.find((c) => c.name === 'Ops telegram')!.config['botToken']).toBe('123456:secret');
   });
 
   it('lists rules and alerts', async () => {
@@ -344,51 +387,63 @@ describe('alerts upsert — null-safe source_id (Postgres regression)', () => {
 describe('notification delivery timeouts (P2.16)', () => {
   let t: TestApp;
   let alerts: AlertsService;
+  let server: http.Server;
+  let host: string;
+  let port: number;
+  let mode: 'ok' | 'hang';
 
   beforeAll(async () => {
     t = await createTestApp();
     alerts = (t.app as any).ctx.alerts as AlertsService;
+    const ip = Object.values(os.networkInterfaces())
+      .flatMap((list) => list ?? [])
+      .find((n) => n.family === 'IPv4' && !n.internal && !n.address.startsWith('169.254.'))?.address;
+    if (!ip) throw new Error('no non-loopback IPv4 interface for the webhook mock');
+    host = ip;
+    mode = 'ok';
+    server = http.createServer((req, res) => {
+      if (mode === 'hang') return; // never answer
+      req.resume();
+      req.on('end', () => {
+        res.setHeader('content-type', 'application/json');
+        res.end('{}');
+      });
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, host, () => {
+        port = (server.address() as { port: number }).port;
+        resolve();
+      });
+    });
   });
 
   afterAll(async () => {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     await t.close();
   });
 
-  it('passes an abort signal to webhook fetch calls', async () => {
+  const url = () => `http://${host}:${port}/hook`;
+
+  it('delivers a webhook POST through the SSRF-safe fetch path', async () => {
+    mode = 'ok';
     const channel = await alerts.createChannel({
       name: 'wired-webhook',
       type: 'webhook',
-      config: { url: 'http://10.0.0.9:9000/hook' },
+      config: { url: url() },
     });
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
-      (_url: RequestInfo | URL, init?: RequestInit) => {
-        expect(init?.signal).toBeInstanceOf(AbortSignal);
-        return Promise.resolve({ ok: true } as Response);
-      },
-    );
-    try {
-      await alerts.sendToChannel(channel, { title: 't', severity: 'warning', message: 'm' });
-    } finally {
-      fetchSpy.mockRestore();
-    }
+    await expect(
+      alerts.sendToChannel(channel, { title: 't', severity: 'warning', message: 'm' }),
+    ).resolves.toBeUndefined();
   });
 
   it('aborts a webhook delivery that never answers', async () => {
+    mode = 'hang';
     const channel = await alerts.createChannel({
       name: 'hung-webhook',
       type: 'webhook',
-      config: { url: 'http://10.0.0.9:9000/hook' },
+      config: { url: url() },
     });
-    // A fetch that never settles on its own — it rejects only when the
-    // AbortSignal fires, mirroring how node-fetch/undici propagate aborts.
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(
-      (_url: RequestInfo | URL, init?: RequestInit) =>
-        new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener('abort', () =>
-            reject(new DOMException('The operation was aborted.', 'AbortError')),
-          );
-        }),
-    );
     try {
       const started = Date.now();
       await expect(
@@ -397,7 +452,7 @@ describe('notification delivery timeouts (P2.16)', () => {
       // The 5 s timeout fired — the caller was not hung forever.
       expect(Date.now() - started).toBeGreaterThanOrEqual(4500);
     } finally {
-      fetchSpy.mockRestore();
+      mode = 'ok';
     }
   });
 });

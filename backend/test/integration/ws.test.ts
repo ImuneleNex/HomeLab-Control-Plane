@@ -47,4 +47,45 @@ describe('websocket hub auth (P1.7)', () => {
     const code = await closed;
     expect(code).toBe(4401);
   });
+
+  it('ignores access tokens passed in the URL query', async () => {
+    const ws = await t.app.injectWS(`/api/ws?token=${encodeURIComponent(user.accessToken)}`);
+    const closed = new Promise<number>((resolve) => ws.on('close', (code) => resolve(code)));
+    await new Promise((r) => setTimeout(r, 50));
+    ws.send(JSON.stringify({ type: 'ping' }));
+    const code = await closed;
+    expect(code).toBe(4401);
+  });
+
+  it('only broadcasts events the connected role may read', async () => {
+    const ws = await t.app.injectWS('/api/ws');
+    const connected = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out waiting for ws.connected')), 5000);
+      ws.on('message', (data) => {
+        if ((JSON.parse(data.toString()) as { type: string }).type === 'ws.connected') {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    ws.send(JSON.stringify({ type: 'auth', token: user.accessToken }));
+    await connected;
+
+    const received: string[] = [];
+    ws.on('message', (data) => received.push(data.toString()));
+    await new Promise((r) => setTimeout(r, 50));
+
+    const base = { severity: 'info' as const, sourceId: 1 };
+    t.bus.publish({ ...base, type: 'audit.recorded', sourceType: 'system-x', message: 'admin only' });
+    t.bus.publish({ ...base, type: 'device.updated', sourceType: 'device', message: 'allowed event' });
+
+    const deadline = Date.now() + 2000;
+    while (!received.some((m) => m.includes('allowed event')) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(received.some((m) => m.includes('allowed event'))).toBe(true);
+    expect(received.some((m) => m.includes('admin only'))).toBe(false);
+    ws.close();
+  });
 });

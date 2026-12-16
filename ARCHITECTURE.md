@@ -26,8 +26,9 @@
 │  backend (node:22-alpine) :8080                             │
 │     │                                                       │
 │     ├──► postgres:16-alpine :5432  (pgdata volume)          │
-│     ├──► /var/run/docker.sock (ro) — локальный Docker       │
-│     │                                                       │
+│     ├──► docker-socket-proxy :2375  (internal docker-sock)  │
+│     │       └──► /var/run/docker.sock (ro) — локальный Docker│
+│     │     (backend сам сокет не монтирует)                  │
 │     │◄── агент (вне compose)                                │
 │     │     AGENT_SERVER_URL=https://... AGENT_TOKEN=...      │
 │     └──► node_exporter (вне compose, опционально)            │
@@ -43,7 +44,7 @@
 
 | Модуль | Ответственность |
 |---|---|
-| `auth` | логин/регистрация, JWT access + refresh-токены, `ensureAdminUser` при старте |
+| `auth` | логин/регистрация, JWT access + refresh в HttpOnly-cookie, `ensureAdminUser` при старте |
 | `users` | CRUD пользователей, защита последнего активного админа |
 | `devices` | каталог устройств, CRUD, история статусов, статистика |
 | `discovery` | ping/ARP/OUI сканирование подсетей, watchdog запущенных сканирований |
@@ -67,9 +68,10 @@ HTTP `Server`-заголовки, SSH-баннеры и mDNS-сервисы бо
 
 ### Сквозные слои
 
-- **`security/`** — `password.ts` (scrypt+соль), `jwt.ts` (access/refresh),
+- **`security/`** — `password.ts` (scrypt+соль), `jwt.ts` (access-токены),
   `rbac.ts` (роли и права), `encryption.ts` (AES-256-GCM секретов),
-  `ssrf.ts` (блокировка private/local адресов для исходящих запросов).
+  `ssrf.ts` (SSRF-блокировка + DNS-pinned `safeFetch` для исходящих HTTP),
+  `authCookie.ts` (HttpOnly refresh-cookie), `clientIp.ts` (доверенный прокси).
 - **`plugins/auth.ts`** — разбор Bearer-токена в `request.user` + декораторы
   `requireAuth` / `requirePerm` (401 vs 403).
 - **`db/`** — единый интерфейс `Db` (query/execute/transaction), драйверы
@@ -152,22 +154,27 @@ GET /api/monitoring/overview           →  дашборд (CPU/RAM/диски)
 
 Каждый значимый факт (устройство найдено, хост добавлен, алерт создан,
 агент потерял связь) публикуется в шину как `DomainEvent` и сохраняется в
-`events`. Frontend подписывается через `/api/ws?token=<access>` и показывает
-события на дашборде в реальном времени. При недоступности WebSocket страницы
-просто опрашивают REST.
+`events`. Frontend подключается к `/api/ws` (без токена в query) и отправляет
+JWT **первым сообщением** `{"type":"auth","token":…}`; после аутентификации
+хаб присылает события, а при невалидной ревалидации закрывает сокет с кодом
+4401. При недоступности WebSocket страницы просто опрашивают REST.
 
 ## Безопасность (кратко)
 
 Подробно — [SECURITY.md](SECURITY.md).
 
 - scrypt для паролей (соль на пользователя, 64-байтовый ключ).
-- Access JWT ~15 мин + refresh с ротацией и ревокацией (таблица
-  `refresh_tokens`, замена токена инвалидирует предыдущий).
+- Access JWT ~15 мин + refresh в HttpOnly-cookie с ротацией по семействам
+  (`refresh_tokens.family_id`): повтор отозванного токена отзывает только его
+  семейство, не затрагивая другие сессии пользователя.
 - RBAC: `admin` (всё), `operator` (управление), `viewer` (чтение). Права
   проверяются декоратором `requirePerm` на каждом маршруте.
 - Секреты каналов/Docker-TLS шифруются AES-256-GCM ключом `ENCRYPTION_KEY`.
-- SSRF: исходящие запросы (node_exporter, webhook, SNMP) не ходят в
-  private/local диапазоны без явного разрешения.
+- SSRF: исходящие HTTP-запросы (node_exporter, webhook, автоматизация) идут
+  через `safeFetch` с DNS-pinning и без редиректов; loopback/link-local/metadata
+  заблокированы, private-диапазоны разрешены осознанно.
+- Docker: backend общается только с фильтрующим `docker-socket-proxy` по
+  внутренней сети; сокет демона монтируется только в прокси (ro).
 - Аудит: каждый mutating-запрос пишет `audit_logs` (кто, что, ресурс, IP, UA).
 - Rate-limit: логин/регистрация — 5/мин на IP.
 

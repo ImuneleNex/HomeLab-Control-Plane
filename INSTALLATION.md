@@ -1,8 +1,10 @@
 # Установка на Ubuntu 24.04
 
 Инструкция по развёртыванию HomeLab Control Plane на свежем Ubuntu 24.04 LTS
-с Docker Compose. Результат: frontend на `http://<сервер>:3000`, API на
-`http://<сервер>:8080`, PostgreSQL в том же compose-стеке.
+с Docker Compose. Результат: UI и API на `http://<сервер>:3000` (nginx раздаёт
+SPA и проксирует `/api`), PostgreSQL, backend и фильтрующий
+`docker-socket-proxy` в том же compose-стеке. Наружу публикуется только
+frontend; backend и Postgres доступны только внутри compose-сети.
 
 ## 1. Подготовка сервера
 
@@ -61,9 +63,16 @@ cp .env.example .env
 JWT_SECRET=$(openssl rand -hex 32)
 ENCRYPTION_KEY=$(openssl rand -hex 32)
 
+# Пароль Postgres (compose требует его явно; используйте URL-безопасные символы
+# или percent-кодируйте его в DATABASE_URL)
+POSTGRES_PASSWORD=change-me-postgres-password
+
 # Надёжный пароль администратора (мин. 8 символов)
 ADMIN_PASSWORD=my-very-strong-password
 ```
+
+`POSTGRES_PASSWORD` не должен содержать неэкранированные `@ : / ? # [ ] %` —
+compose подставляет его в `DATABASE_URL`.
 
 Опционально:
 
@@ -72,9 +81,10 @@ ADMIN_PASSWORD=my-very-strong-password
 | `DISCOVERY_SUBNETS` | подсети для сканирования, через запятую |
 | `ALLOW_REGISTRATION` | разрешить самостоятельную регистрацию (`true`/`false`) |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | глобальный Telegram-канал (можно настроить и в UI) |
-| `TRUSTED_PROXY` | IP прокси перед backend (для верных IP в аудите/rate-limit) |
-| `FRONTEND_PORT` | порт фронтенда (по умолчанию 3000) |
-| `API_PORT` | порт API (по умолчанию 8080) |
+| `TRUSTED_PROXY` | IP/CIDR доверенного прокси перед backend; в compose по умолчанию `172.30.0.12/32` (nginx) |
+| `COOKIE_SECURE` | `auto` (по умолчанию: `Secure` при HTTPS/доверенном `X-Forwarded-Proto`), `true` или `false` (только для локальной разработки по HTTP) |
+| `FRONTEND_PORT` | публикуемый порт фронтенда (по умолчанию 3000) |
+| `API_PORT` | внутренний порт backend (в compose 8080, наружу не публикуется) |
 
 ## 5. Запуск
 
@@ -86,9 +96,13 @@ sudo docker compose up -d --build
 
 ```bash
 sudo docker compose ps
-curl http://127.0.0.1:8080/api/health
+curl http://127.0.0.1:3000/api/health
 # {"ok":true,"time":"..."}
 ```
+
+В compose backend не получает `/var/run/docker.sock` и не входит в docker-группу:
+сокет монтируется только read-only в сайдкар `docker-socket-proxy`, а backend
+ходит к нему по внутренней сети `docker-sock` (`DOCKER_SOCKET_PATH=http://docker-socket-proxy:2375`).
 
 Логи:
 
@@ -122,8 +136,9 @@ npm install
 npm run build
 
 # Токен берём из UI: Мониторинг → Добавить хост
+# API проксируется через nginx на порту 3000 (backend :8080 наружу не открыт)
 sudo tee /etc/homelab-agent.env > /dev/null <<EOF
-AGENT_SERVER_URL=http://<сервер>:8080
+AGENT_SERVER_URL=http://<сервер>:3000
 AGENT_TOKEN=<токен из UI>
 SMARTCTL_ENABLED=true
 EOF
@@ -179,7 +194,10 @@ homelab.example.com {
 sudo systemctl restart caddy
 ```
 
-После этого `AGENT_SERVER_URL=https://homelab.example.com`.
+После этого `AGENT_SERVER_URL=https://homelab.example.com`. Caddy передаёт
+`X-Forwarded-Proto: https`, nginx пробрасывает его доверенному backend, поэтому
+при `COOKIE_SECURE=auto` refresh-cookie получает `Secure`. Если TLS-terminating
+прокси не передаёт этот заголовок, задайте `COOKIE_SECURE=true` в `.env`.
 
 ## 9. Обновление
 
@@ -206,7 +224,8 @@ gunzip -c backup-*.sql.gz | sudo docker exec -i homelab-postgres psql -U homelab
 
 | Симптом | Решение |
 |---|---|
-| `JWT_SECRET is required` при `up` | заполнить `.env` (см. шаг 4) |
+| `JWT_SECRET is required` / `POSTGRES_PASSWORD is required` при `up` | заполнить `.env` (см. шаг 4) |
 | Backend не стартует после смены ENCRYPTION_KEY | ключ меняет шифрование секретов; старые секреты не расшифруются — пересоздайте каналы/хосты |
-| Сканирование ничего не находит | ping в подсети требует прав: `sudo setcap cap_net_raw=+ep $(which node)` для backend-процесса, или запускать backend от root в контейнере (compose по умолчанию — root) |
+| Сканирование ничего не находит | ping требует `CAP_NET_RAW`: в compose образ backend уже получает capability через `setcap`; при локальном запуске выполните `sudo setcap cap_net_raw=+ep $(which node)` |
+| Docker-контейнеры не видны | проверьте `docker compose ps` (должен быть `docker-socket-proxy`) и доступ backend к `http://docker-socket-proxy:2375` изнутри compose-сети |
 | Агент пишет «HTTP 401» | неверный/просроченный токен; перевыпустите: Мониторинг → хост → ротация |

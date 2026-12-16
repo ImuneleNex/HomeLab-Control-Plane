@@ -1,5 +1,8 @@
-import { isIP } from 'node:net';
+import { isIP, type LookupFunction } from 'node:net';
 import { lookup as dnsLookup } from 'node:dns/promises';
+import { request as httpRequest, type RequestOptions } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { Readable } from 'node:stream';
 
 /**
  * SSRF guard for outbound connections initiated by the server
@@ -23,8 +26,10 @@ export function isBlockedTarget(host: string): { blocked: boolean; reason?: stri
   if (/^(metadata\.google\.internal|.*\.169\.254\.169\.254.*)$/.test(lower)) {
     return { blocked: true, reason: 'cloud metadata endpoint' };
   }
-  // A trailing dot is the same name ('localhost.' resolves like 'localhost').
-  if (lower.replace(/\.$/, '') === 'localhost') {
+  // A trailing dot is the same name ('localhost.' resolves like 'localhost'),
+  // and per RFC 6761 every `*.localhost` subdomain is loopback-loopback.
+  const hostNoDot = lower.replace(/\.$/, '');
+  if (hostNoDot === 'localhost' || hostNoDot.endsWith('.localhost')) {
     return { blocked: true, reason: 'loopback host' };
   }
 
@@ -127,11 +132,20 @@ function checkIp(ip: string): { blocked: boolean; reason?: string } {
     const lo = parseInt(mappedHex[2]!, 16);
     return checkIp(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
   }
-  if (lower === '::' || lower.startsWith('fe80:') || lower === '::1') {
+  if (lower === '::' || lower === '::1') {
     return { blocked: true, reason: 'loopback/link-local IPv6' };
   }
-  if (lower.startsWith('ff')) {
-    return { blocked: true, reason: 'IPv6 multicast' };
+  // First 16-bit group (compressed leading `::` means the group is zero).
+  const firstGroup = parseInt(lower.startsWith('::') ? '0' : (lower.split(':')[0] || '0'), 16);
+  if (Number.isFinite(firstGroup)) {
+    // fe80::/10 — link-local unicast spans fe80..febf, not only the fe80: prefix.
+    if ((firstGroup & 0xffc0) === 0xfe80) {
+      return { blocked: true, reason: 'IPv6 link-local' };
+    }
+    // ff00::/8 — multicast.
+    if ((firstGroup & 0xff00) === 0xff00) {
+      return { blocked: true, reason: 'IPv6 multicast' };
+    }
   }
   return { blocked: false };
 }
@@ -155,29 +169,163 @@ export function assertSafeUrlShape(raw: string): { ok: true } | { ok: false; rea
   return { ok: true };
 }
 
-/** Validate a URL for scraping (node_exporter / webhooks) — async, resolves hostnames (fail-closed). */
-export async function assertSafeUrl(raw: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+export interface ResolvedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+/** Custom resolver injection point (defaults to system DNS). */
+export type DnsResolver = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+
+const systemResolver: DnsResolver = (hostname) =>
+  dnsLookup(hostname, { all: true, verbatim: true });
+
+export type SafeUrlResult =
+  | { ok: true; url: URL; addresses: ResolvedAddress[]; isIpLiteral: boolean }
+  | { ok: false; reason: string };
+
+/**
+ * Validate a URL and resolve its hostname once. The returned addresses are
+ * what the outbound connection MUST use (see `safeFetch`) so a second lookup
+ * cannot be rebound to an internal target between validation and connect.
+ */
+export async function resolveSafeUrl(raw: string, resolve: DnsResolver = systemResolver): Promise<SafeUrlResult> {
   const shape = assertSafeUrlShape(raw);
   if (!shape.ok) return shape;
-  const hostname = new URL(raw).hostname;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return { ok: false, reason: 'malformed URL' };
+  }
+  // URL.hostname keeps the brackets around IPv6 literals ('[::1]').
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const literalFamily = isIP(host);
+  if (literalFamily !== 0) {
+    return {
+      ok: true,
+      url,
+      addresses: [{ address: host, family: literalFamily === 6 ? 6 : 4 }],
+      isIpLiteral: true,
+    };
+  }
   // Hostname that is not an IP literal: resolve it NOW and evaluate every
   // address the resolver returns (DNS-rebinding / TOCTOU hardening). A name
   // that resolves to a blocked address, or that fails to resolve at all, is
   // rejected — fail closed, so a transient DNS outage never reopens the hole
   // the literal checks above just closed.
-  if (isIP(hostname) === 0 && hostname !== 'localhost' && !hostname.endsWith('.localhost')) {
-    try {
-      const addrs = await dnsLookup(hostname, { all: true, verbatim: true });
-      if (addrs.length === 0) return { ok: false, reason: 'host resolved to no addresses' };
-      for (const a of addrs) {
-        const r = isBlockedTarget(a.address);
-        if (r.blocked) {
-          return { ok: false, reason: `resolved ${a.family === 6 ? 'IPv6' : 'IPv4'} ${a.address}: ${r.reason ?? 'blocked target'}` };
+  let addrs: Array<{ address: string; family: number }>;
+  try {
+    addrs = await resolve(host);
+  } catch {
+    return { ok: false, reason: 'DNS resolution failed (fail-closed)' };
+  }
+  if (addrs.length === 0) return { ok: false, reason: 'host resolved to no addresses' };
+  const addresses: ResolvedAddress[] = [];
+  for (const a of addrs) {
+    const r = isBlockedTarget(a.address);
+    if (r.blocked) {
+      return {
+        ok: false,
+        reason: `resolved ${a.family === 6 ? 'IPv6' : 'IPv4'} ${a.address}: ${r.reason ?? 'blocked target'}`,
+      };
+    }
+    addresses.push({ address: a.address, family: a.family === 6 ? 6 : 4 });
+  }
+  return { ok: true, url, addresses, isIpLiteral: false };
+}
+
+/** Validate a URL for scraping (node_exporter / webhooks) — async, resolves hostnames (fail-closed). */
+export async function assertSafeUrl(
+  raw: string,
+  resolve: DnsResolver = systemResolver,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const result = await resolveSafeUrl(raw, resolve);
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason };
+}
+
+export interface SafeFetchInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | Buffer | Uint8Array;
+  signal?: AbortSignal;
+}
+
+/**
+ * Outbound HTTP(S) with DNS pinning and no redirect following.
+ *
+ * `resolveSafeUrl` resolves the hostname once and validates every address;
+ * the socket's `lookup` is then replaced with a function that always returns
+ * those validated addresses, so DNS rebinding between check and connect is
+ * impossible. Redirects are returned as-is (3xx => `ok === false` to callers)
+ * instead of being followed to an unvalidated target.
+ */
+export async function safeFetch(
+  rawUrl: string,
+  init: SafeFetchInit = {},
+  resolve: DnsResolver = systemResolver,
+): Promise<Response> {
+  const target = await resolveSafeUrl(rawUrl, resolve);
+  if (!target.ok) throw new Error(`unsafe outbound url: ${target.reason}`);
+  const { url, addresses, isIpLiteral } = target;
+  const method = (init.method ?? 'GET').toUpperCase();
+  const headers = new Headers(init.headers);
+  const body =
+    init.body === undefined
+      ? undefined
+      : typeof init.body === 'string'
+        ? Buffer.from(init.body, 'utf8')
+        : Buffer.from(init.body);
+  if (body && !headers.has('content-length')) {
+    headers.set('content-length', String(body.byteLength));
+  }
+  const lookup: LookupFunction = (_hostname, options, callback) => {
+    const wantsAll = typeof options === 'object' && options !== null && options.all === true;
+    if (wantsAll) {
+      (callback as (err: null, addresses: ResolvedAddress[]) => void)(
+        null,
+        addresses.map((a) => ({ address: a.address, family: a.family })),
+      );
+    } else {
+      (callback as (err: null, address: string, family: number) => void)(
+        null,
+        addresses[0]!.address,
+        addresses[0]!.family,
+      );
+    }
+  };
+  const options: RequestOptions = {
+    method,
+    headers: Object.fromEntries(headers.entries()),
+    // IP literals are connected to directly; hostnames go through the pinned
+    // lookup so no extra DNS query happens at connect time.
+    lookup: isIpLiteral ? undefined : lookup,
+    signal: init.signal,
+  };
+  const requestFn = (url.protocol === 'https:' ? httpsRequest : httpRequest) as typeof httpRequest;
+
+  return new Promise<Response>((resolveResponse, reject) => {
+    const req = requestFn(url, options, (res) => {
+      const status = res.statusCode ?? 0;
+      const responseHeaders = new Headers();
+      for (const [key, value] of Object.entries(res.headers)) {
+        if (value === undefined) continue;
+        if (Array.isArray(value)) {
+          for (const item of value) responseHeaders.append(key, item);
+        } else {
+          responseHeaders.set(key, value);
         }
       }
-    } catch {
-      return { ok: false, reason: 'DNS resolution failed (fail-closed)' };
-    }
-  }
-  return { ok: true };
+      // 204/304/HEAD responses have no body (Response rejects a stream).
+      const bodyAllowed = method !== 'HEAD' && status !== 204 && status !== 304 && status !== 205;
+      if (!bodyAllowed) res.resume();
+      const stream = bodyAllowed
+        ? (Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>)
+        : null;
+      resolveResponse(new Response(stream, { status, headers: responseHeaders }));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
 }

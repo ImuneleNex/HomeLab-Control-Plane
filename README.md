@@ -59,12 +59,16 @@ everything in one place.
 ### Security
 
 - Passwords: scrypt with salt (`crypto.scrypt`).
-- JWT access tokens (short TTL) with refresh-token rotation; logout revokes
-  outstanding access tokens (per-user token epoch).
+- JWT access tokens (short TTL) with rotating refresh tokens in an
+  HttpOnly/SameSite=Strict cookie; replay revokes only that token family and
+  logout revokes outstanding access tokens (per-user token epoch).
 - RBAC on every route (401 — not authenticated, 403 — insufficient permissions).
 - Secrets (Telegram tokens, TLS keys) encrypted with AES-256-GCM at rest.
-- SSRF protection for outbound requests (loopback/link-local/metadata blocked;
-  private ranges are a product feature for home networks).
+- Docker access is isolated behind the filtered `docker-socket-proxy` sidecar;
+  the backend never mounts the host Docker socket.
+- SSRF protection for outbound HTTP (node_exporter, webhooks, automation):
+  DNS-pinned connections, redirects refused, loopback/link-local/metadata
+  blocked; private ranges are a product feature for home networks.
 - Full input validation (zod), rate limiting on login and sensitive routes.
 - Complete audit log of user actions with spoof-proof client IPs.
 - Details in [SECURITY.md](SECURITY.md).
@@ -80,9 +84,9 @@ cp .env.example .env
 # 2. Bring up the full stack
 docker compose up -d --build
 
-# 3. Open the UI
-#    http://localhost:3000   (frontend)
-#    http://localhost:8080/api/health  (API)
+# 3. Open the UI (API is served through the same nginx proxy)
+#    http://localhost:3000
+#    http://localhost:3000/api/health
 ```
 
 Log in with the admin account (`ADMIN_USERNAME` / `ADMIN_PASSWORD` from `.env`).
@@ -111,7 +115,7 @@ AGENT_SERVER_URL=http://127.0.0.1:8080 AGENT_TOKEN=<token> npm run dev
 
 ```bash
 npm run typecheck   # tsc across all workspaces
-npm run test        # 317 тестов (backend, vitest): unit + integration + миграции + docker-compose
+npm run test        # тесты бэкенда (vitest): unit + integration + миграции + docker-compose
 ```
 
 ### Repository structure
@@ -127,15 +131,20 @@ homelab-control-plane/
 │       └── db/         # postgres + sqlite drivers, migrations
 ├── frontend/           # React 18 + Vite + TypeScript, React Flow, dark theme
 │   └── src/
-│       ├── api/        # typed client + refresh tokens
+│       ├── api/        # typed client + access token (refresh is an HttpOnly cookie)
 │       ├── pages/      # 11 pages
 │       ├── components/ # UI kit (no UI framework)
 │       ├── topology/   # topology map components (nodes, layout, export/import)
 │       └── ws/         # WebSocket event subscription
 ├── agent/              # metrics agent (zero external dependencies)
-├── docker-compose.yml  # postgres + backend + frontend
+├── docker-compose.yml  # postgres + backend + frontend + docker-socket-proxy
 ├── Makefile            # handy commands
-└── docs/               # architecture, API, installation, security, contributing
+├── ARCHITECTURE.md     # architecture, components, data flows, DB
+├── API.md              # complete REST API and WebSocket reference
+├── INSTALLATION.md     # installation on Ubuntu 24.04, Docker, systemd, HTTPS
+├── SECURITY.md         # threat model and security measures
+├── CONTRIBUTING.md     # how to contribute, rules, CI
+└── LICENSE             # MIT license
 ```
 
 ### Documentation
@@ -150,7 +159,7 @@ homelab-control-plane/
 
 ### License
 
-MIT
+[MIT](LICENSE)
 
 ---
 
@@ -204,12 +213,16 @@ MIT
 ## Безопасность
 
 - Пароли: scrypt с солью (`crypto.scrypt`).
-- JWT access-токен (короткий TTL) + ротация refresh-токенов; logout гасит
-  все выданные access-токены (per-user token epoch).
+- JWT access-токен (короткий TTL) + ротация refresh-токенов в HttpOnly-cookie
+  (`SameSite=Strict`); повтор старого токена отзывает только его семейство,
+  logout гасит все выданные access-токены (per-user token epoch).
 - RBAC на каждом маршруте (401 — не авторизован, 403 — нет прав).
 - Секреты (Telegram-токены, TLS-ключи) шифруются AES-256-GCM на хранении.
-- SSRF-защита исходящих запросов (блокируются loopback/link-local/metadata;
-  private-диапазоны — функция продукта для домашней сети).
+- Доступ к Docker изолирован фильтрующим сайдкаром `docker-socket-proxy`;
+  backend не монтирует Docker-сокет хоста.
+- SSRF-защита исходящих HTTP-запросов (node_exporter, webhook, автоматизация):
+  DNS-pinning, запрет редиректов, блокировка loopback/link-local/metadata;
+  private-диапазоны — функция продукта для домашней сети.
 - Валидация всех входных данных (zod), rate-limit на логин и чувствительных
   маршрутах.
 - Полный журнал аудита действий пользователей с защитой от подделки IP.
@@ -226,9 +239,9 @@ cp .env.example .env
 # 2. Поднять полный стек
 docker compose up -d --build
 
-# 3. Открыть UI
-#    http://localhost:3000   (frontend)
-#    http://localhost:8080/api/health  (API)
+# 3. Открыть UI (API доступен через тот же nginx-прокси)
+#    http://localhost:3000
+#    http://localhost:3000/api/health
 ```
 
 Войти под учёткой администратора (`ADMIN_USERNAME` / `ADMIN_PASSWORD` из `.env`).
@@ -257,7 +270,7 @@ AGENT_SERVER_URL=http://127.0.0.1:8080 AGENT_TOKEN=<токен> npm run dev
 
 ```bash
 npm run typecheck   # tsc во всех workspace'ах
-npm run test        # 317 тестов (backend, vitest): unit + integration + миграции + docker-compose
+npm run test        # тесты бэкенда (vitest): unit + integration + миграции + docker-compose
 ```
 
 ## Структура репозитория
@@ -273,15 +286,20 @@ homelab-control-plane/
 │       └── db/         # postgres + sqlite драйверы, миграции
 ├── frontend/           # React 18 + Vite + TypeScript, React Flow, тёмная тема
 │   └── src/
-│       ├── api/        # типизированный клиент + refresh-токены
+│       ├── api/        # типизированный клиент + access-токен (refresh в HttpOnly cookie)
 │       ├── pages/      # 11 страниц
 │       ├── components/ # UI-кит (без UI-фреймворка)
 │       ├── topology/   # компоненты карты топологии (узлы, раскладка, экспорт/импорт)
 │       └── ws/         # WebSocket-подписка на события
 ├── agent/              # агент метрик (ноль внешних зависимостей)
-├── docker-compose.yml  # postgres + backend + frontend
+├── docker-compose.yml  # postgres + backend + frontend + docker-socket-proxy
 ├── Makefile            # удобные команды
-└── docs/               # архитектура, API, установка, безопасность, контрибьюция
+├── ARCHITECTURE.md     # архитектура, компоненты, потоки данных, БД
+├── API.md              # полный справочник REST API и WebSocket
+├── INSTALLATION.md     # установка на Ubuntu 24.04, Docker, systemd, HTTPS
+├── SECURITY.md         # модель угроз и меры защиты
+├── CONTRIBUTING.md     # как контрибьютить, правила, CI
+└── LICENSE             # лицензия MIT
 ```
 
 ## Документация
@@ -296,4 +314,4 @@ homelab-control-plane/
 
 ## Лицензия
 
-MIT
+[MIT](LICENSE)

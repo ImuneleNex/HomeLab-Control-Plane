@@ -6,14 +6,13 @@ on:
   pull_request:
 
 # Dummy values for `docker compose config`/build — the compose file requires
-# JWT_SECRET/ENCRYPTION_KEY/ADMIN_PASSWORD/DOCKER_GROUP_GID via `${VAR:?}`.
+# JWT_SECRET/ENCRYPTION_KEY/ADMIN_PASSWORD/POSTGRES_PASSWORD via `${VAR:?}`.
 # Real secrets are never stored here.
 env:
-  JWT_SECRET: ci-only-dummy-secret-do-not-use
+  JWT_SECRET: ci-only-dummy-secret-do-not-use-32b
   ENCRYPTION_KEY: deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef
   ADMIN_PASSWORD: Ci-Test-Password-123!
   POSTGRES_PASSWORD: homelab
-  DOCKER_GROUP_GID: "104"
 
 jobs:
   backend:
@@ -28,6 +27,8 @@ jobs:
           cache-dependency-path: package-lock.json
       - name: Install
         run: npm ci
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
       - name: Declared deps resolve
         run: npm ls fastify-plugin
       - name: Typecheck

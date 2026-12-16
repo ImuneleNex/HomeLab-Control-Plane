@@ -1,5 +1,12 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
-import { createTestApp, loginAsAdmin, registerUser, type TestApp, type TestUser } from '../helpers/testApp.js';
+import {
+  createTestApp,
+  loginAsAdmin,
+  refreshCookieHeader,
+  registerUser,
+  type TestApp,
+  type TestUser,
+} from '../helpers/testApp.js';
 
 /**
  * Regression: the session cache (30 s TTL) was only invalidated on logout.
@@ -89,6 +96,60 @@ describe('user changes invalidate sessions immediately', () => {
       headers: { authorization: `Bearer ${secondAdmin.accessToken}` },
     });
     expect(denied.statusCode).toBe(403);
+  });
+
+  it('a password change revokes access and refresh tokens immediately', async () => {
+    const user = await registerUser(t.app, 'sess-passwd');
+    const id = await userIdFor('sess-passwd');
+
+    const res = await t.app.inject({
+      method: 'PUT',
+      url: `/api/users/${id}`,
+      headers: adminAuth(),
+      payload: { password: 'NewPassw0rd!changed' },
+    });
+    expect(res.statusCode).toBe(200);
+
+    const me = await t.app.inject({
+      method: 'GET',
+      url: '/api/auth/me',
+      headers: { authorization: `Bearer ${user.accessToken}` },
+    });
+    expect(me.statusCode).toBe(401);
+
+    const refresh = await t.app.inject({
+      method: 'POST',
+      url: '/api/auth/refresh',
+      headers: { cookie: refreshCookieHeader(user.refreshToken) },
+    });
+    expect(refresh.statusCode).toBe(401);
+
+    // Old tokens are dead, but the account still exists with the new hash.
+    const rows = await t.app.db.query<{ password_hash: string }>(
+      'SELECT password_hash FROM users WHERE id = ?',
+      [id],
+    );
+    expect(rows[0]!.password_hash).not.toContain('NewPassw0rd!changed');
+  });
+
+  it('blocks an admin from demoting or deactivating themselves as the last active admin', async () => {
+    const id = await userIdFor('admin');
+    for (const payload of [{ role: 'viewer' }, { isActive: false }]) {
+      const res = await t.app.inject({
+        method: 'PUT',
+        url: `/api/users/${id}`,
+        headers: adminAuth(),
+        payload,
+      });
+      expect(res.statusCode).toBe(409);
+    }
+    // The admin still has access.
+    const me = await t.app.inject({
+      method: 'GET',
+      url: '/api/users',
+      headers: adminAuth(),
+    });
+    expect(me.statusCode).toBe(200);
   });
 
   it('a deleted user is rejected on their very next request', async () => {

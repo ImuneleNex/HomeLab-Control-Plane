@@ -6,7 +6,7 @@ import { MetricsService } from '../monitoring/metrics.service.js';
 import { DevicesService, type DeviceRecord } from '../devices/devices.service.js';
 import { StorageService } from '../storage/storage.service.js';
 import { AlertsService } from '../alerts/alerts.service.js';
-import { assertSafeUrl } from '../../security/ssrf.js';
+import { safeFetch } from '../../security/ssrf.js';
 import { logger } from '../../logger.js';
 
 export interface AutomationRecord {
@@ -548,13 +548,15 @@ export class AutomationService {
       }
       case 'webhook': {
         const url = String(action.url ?? '');
-        const check = await assertSafeUrl(url);
-        if (!check.ok) throw new Error(`unsafe webhook url: ${check.reason}`);
         const payload = action.payload ?? { message: automation.name };
-        const res = await fetch(url, {
+        // safeFetch validates the target, pins the validated DNS addresses and
+        // refuses redirects; the timeout bounds a dead receiver.
+        const res = await safeFetch(url, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(payload),
+          // Bound the outbound call so a dead receiver cannot hang the engine.
+          signal: AbortSignal.timeout(5000),
         });
         if (!res.ok) throw new Error(`webhook HTTP ${res.status}`);
         return true;

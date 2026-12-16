@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { AlertsService, validateCondition } from './alerts.service.js';
 import { auditRequest } from '../../plugins/auth.js';
+import { hasPermission } from '../../security/rbac.js';
 
 const ruleSchema = z.object({
   name: z.string().min(1).max(128),
@@ -31,6 +32,17 @@ const alertQuery = z.object({
   severity: z.enum(['info', 'warning', 'critical']).optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
 });
+
+const SECRET_CONFIG_KEY = /(token|secret|key|password|passwd|auth|url)/i;
+
+/** Redact secret-looking channel config values while keeping the object shape. */
+function maskChannelConfig(config: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(config)) {
+    out[key] = SECRET_CONFIG_KEY.test(key) ? '***' : value;
+  }
+  return out;
+}
 
 export async function alertRoutes(app: FastifyInstance): Promise<void> {
   const alerts = app.ctx.alerts;
@@ -68,7 +80,16 @@ export async function alertRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- Channels ----
   app.get('/api/alerts/channels', { preHandler: app.requirePerm('alerts:read') }, async (request, reply) => {
-    return reply.send({ channels: await alerts.listChannels() });
+    const channels = await alerts.listChannels();
+    // Secrets (botToken, webhook URL/token in query) must not reach read-only
+    // roles. Only alerts:manage callers get the decrypted config; viewers get
+    // a masked copy (shape preserved, values redacted).
+    const canManage = hasPermission(request.user?.role, 'alerts:manage');
+    return reply.send({
+      channels: canManage
+        ? channels
+        : channels.map((c) => ({ ...c, config: maskChannelConfig(c.config) })),
+    });
   });
 
   app.post('/api/alerts/channels', { preHandler: app.requirePerm('alerts:manage') }, async (request, reply) => {

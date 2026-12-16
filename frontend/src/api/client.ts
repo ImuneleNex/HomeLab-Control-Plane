@@ -9,22 +9,26 @@ import type {
 } from './types';
 
 // ---------- token storage ----------
+// Only the short-lived access token is kept in JS storage. The refresh token
+// lives in an HttpOnly cookie set by the backend and is never readable here.
 const ACCESS_KEY = 'hcp.access';
-const REFRESH_KEY = 'hcp.refresh';
+const LEGACY_REFRESH_KEY = 'hcp.refresh';
+try {
+  // Clean up any refresh token persisted by older builds.
+  localStorage.removeItem(LEGACY_REFRESH_KEY);
+} catch {
+  /* localStorage unavailable */
+}
 
 export function getAccessToken(): string | null {
   return localStorage.getItem(ACCESS_KEY);
 }
-export function getRefreshToken(): string | null {
-  return localStorage.getItem(REFRESH_KEY);
-}
-export function setTokens(access: string, refresh: string): void {
+export function setTokens(access: string): void {
   localStorage.setItem(ACCESS_KEY, access);
-  localStorage.setItem(REFRESH_KEY, refresh);
 }
 export function clearTokens(): void {
   localStorage.removeItem(ACCESS_KEY);
-  localStorage.removeItem(REFRESH_KEY);
+  localStorage.removeItem(LEGACY_REFRESH_KEY);
 }
 
 // ---------- low-level fetch ----------
@@ -47,42 +51,47 @@ interface RequestOptions {
 
 let refreshing: Promise<string> | null = null;
 
-async function refreshAccessToken(): Promise<string> {
-  const refresh = getRefreshToken();
-  if (!refresh) throw new ApiError(401, 'UNAUTHORIZED', 'no refresh token');
-  let res: Response;
-  try {
-    res = await fetch('/api/auth/refresh', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ refreshToken: refresh }),
-    });
-  } catch (err) {
-    // Network-level failure (offline, DNS, aborted): the refresh token is NOT
-    // invalid — keep the session so the next request retries once the backend
-    // is reachable again.
-    throw new ApiError(0, 'NETWORK_ERROR', err instanceof Error ? err.message : 'network error');
+async function refreshAccessToken(staleAccessToken: string | null): Promise<string> {
+  const doRefresh = async (): Promise<string> => {
+    // Another tab may already have refreshed while we waited for the lock.
+    const latest = getAccessToken();
+    if (latest && latest !== staleAccessToken) return latest;
+    let res: Response;
+    try {
+      res = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        credentials: 'same-origin',
+      });
+    } catch (err) {
+      // Network-level failure (offline, DNS, aborted): the session is NOT
+      // invalid — keep it so the next request retries once the backend is
+      // reachable again.
+      throw new ApiError(0, 'NETWORK_ERROR', err instanceof Error ? err.message : 'network error');
+    }
+    if (res.status === 401) {
+      // The HttpOnly refresh cookie was revoked/expired. Drop the access
+      // token so the UI goes back to the login screen.
+      clearTokens();
+      throw new ApiError(401, 'UNAUTHORIZED', 'refresh failed');
+    }
+    if (!res.ok) {
+      // 5xx / proxy error: transient — keep the session, surface the failure.
+      throw new ApiError(res.status, 'REFRESH_UNAVAILABLE', `refresh failed with HTTP ${res.status}`);
+    }
+    const body = (await res.json().catch(() => null)) as { accessToken?: string } | null;
+    if (!body?.accessToken) {
+      // Never store a half-shaped response.
+      throw new ApiError(500, 'BAD_REFRESH_RESPONSE', 'unexpected refresh response');
+    }
+    setTokens(body.accessToken);
+    return body.accessToken;
+  };
+  // Serialize refreshes across tabs (rotation revokes the previous cookie, so
+  // two tabs racing the same HttpOnly cookie would trip replay detection).
+  if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+    return navigator.locks.request('hlp-auth-refresh', () => doRefresh());
   }
-  if (res.status === 401) {
-    // Definitive rejection. The token may have been rotated by ANOTHER tab in
-    // the meantime (rotation revokes the previous token) — in that case the
-    // fresh tokens are already in localStorage and clearing here would log
-    // every tab out. Only clear when the stored token is still the one we sent.
-    if (getRefreshToken() === refresh) clearTokens();
-    throw new ApiError(401, 'UNAUTHORIZED', 'refresh failed');
-  }
-  if (!res.ok) {
-    // 5xx / proxy error: transient — keep the session, surface the failure.
-    throw new ApiError(res.status, 'REFRESH_UNAVAILABLE', `refresh failed with HTTP ${res.status}`);
-  }
-  const body = (await res.json().catch(() => null)) as AuthResult | null;
-  if (!body?.accessToken || !body?.refreshToken) {
-    // Never store a half-shaped response: an "undefined" token would be
-    // truthy and sent on every subsequent request.
-    throw new ApiError(500, 'BAD_REFRESH_RESPONSE', 'unexpected refresh response');
-  }
-  setTokens(body.accessToken, body.refreshToken);
-  return body.accessToken;
+  return doRefresh();
 }
 
 async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
@@ -100,6 +109,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const doFetch = (): Promise<Response> =>
     fetch(url, {
       method: opts.method ?? 'GET',
+      credentials: 'same-origin',
       headers: {
         ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}),
         ...headers,
@@ -111,7 +121,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
 
   // One automatic refresh-and-retry on 401 (expired access token).
   if (res.status === 401 && token && opts.auth !== false) {
-    refreshing ??= refreshAccessToken().finally(() => {
+    refreshing ??= refreshAccessToken(token).finally(() => {
       refreshing = null;
     });
     try {
@@ -158,7 +168,7 @@ export const api = {
     request<AuthResult>('/api/auth/login', { method: 'POST', body: { username, password }, auth: false }),
   register: (username: string, password: string, email: string) =>
     request<AuthResult>('/api/auth/register', { method: 'POST', body: { username, password, email }, auth: false }),
-  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST', body: { refreshToken: getRefreshToken() }, auth: false }),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST', auth: false }),
   me: () => request<{ user: User }>('/api/auth/me'),
   capabilities: () => request<Capabilities>('/api/auth/capabilities', { auth: false }),
 

@@ -105,10 +105,161 @@ export async function rollbackLast(db: Db, driver: Driver): Promise<void> {
   await db.execute('DELETE FROM schema_migrations WHERE version = ?', [row.version]);
 }
 
-/** Split a migration file into individual statements (semicolon at EOL). */
-function splitStatements(sql: string): string[] {
-  return sql
-    .split(/;\s*$/m)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
+/**
+ * Split a migration file into individual statements. Semicolons inside
+ * strings, quoted identifiers, line/block comments, PostgreSQL dollar-quoted
+ * bodies (`$$ ... $$` / `$tag$ ... $tag$`) and `CREATE TRIGGER ... BEGIN ...
+ * END;` bodies are not statement separators.
+ */
+export function splitStatements(sql: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let i = 0;
+  let single = false;
+  let double = false;
+  let lineComment = false;
+  let blockDepth = 0;
+  let dollarTag: string | null = null;
+  let word = '';
+  let triggerDepth = 0;
+
+  const flushWord = () => {
+    if (!word) return;
+    const upper = word.toUpperCase();
+    const lead = cur.replace(/^\s*(?:(?:--[^\n]*\n)|\/\*[\s\S]*?\*\/|\s)+/g, '');
+    const isTrigger = /^CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TRIGGER\b/i.test(lead);
+    if (isTrigger && upper === 'BEGIN') triggerDepth++;
+    else if (triggerDepth > 0 && upper === 'CASE') triggerDepth++;
+    else if (triggerDepth > 0 && upper === 'END') triggerDepth--;
+    word = '';
+  };
+
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    const next = sql[i + 1];
+    if (lineComment) {
+      cur += ch;
+      if (ch === '\n') lineComment = false;
+      i++;
+      continue;
+    }
+    if (blockDepth > 0) {
+      if (ch === '/' && next === '*') {
+        blockDepth++;
+        cur += '/*';
+        i += 2;
+        continue;
+      }
+      if (ch === '*' && next === '/') {
+        blockDepth--;
+        cur += '*/';
+        i += 2;
+        continue;
+      }
+      cur += ch;
+      i++;
+      continue;
+    }
+    if (dollarTag) {
+      if (sql.startsWith(dollarTag, i)) {
+        cur += dollarTag;
+        i += dollarTag.length;
+        dollarTag = null;
+        continue;
+      }
+      cur += ch;
+      i++;
+      continue;
+    }
+    if (single) {
+      cur += ch;
+      if (ch === "'") {
+        if (next === "'") {
+          cur += next;
+          i += 2;
+          continue;
+        }
+        single = false;
+      }
+      i++;
+      continue;
+    }
+    if (double) {
+      cur += ch;
+      if (ch === '"') {
+        if (next === '"') {
+          cur += next;
+          i += 2;
+          continue;
+        }
+        double = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '-' && next === '-') {
+      lineComment = true;
+      cur += '--';
+      i += 2;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      blockDepth = 1;
+      cur += '/*';
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      single = true;
+      cur += ch;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      double = true;
+      cur += ch;
+      i++;
+      continue;
+    }
+    if (ch === '$') {
+      const m = /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(sql.slice(i));
+      if (m) {
+        dollarTag = m[0];
+        cur += dollarTag;
+        i += dollarTag.length;
+        continue;
+      }
+    }
+    if (/[A-Za-z0-9_]/.test(ch)) {
+      word += ch;
+      cur += ch;
+      i++;
+      continue;
+    }
+    if (word) flushWord();
+    if (ch === ';') {
+      if (triggerDepth > 0) {
+        cur += ch;
+      } else {
+        const stmt = cur.trim();
+        if (hasSqlContent(stmt)) out.push(stmt);
+        cur = '';
+      }
+      i++;
+      continue;
+    }
+    cur += ch;
+    i++;
+  }
+  if (word) flushWord();
+  const tail = cur.trim();
+  if (hasSqlContent(tail)) out.push(tail);
+  return out;
+}
+
+function hasSqlContent(stmt: string): boolean {
+  return stmt
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/--[^\n]*/g, ' ')
+    .trim().length > 0;
 }

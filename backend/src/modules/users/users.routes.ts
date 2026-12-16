@@ -79,11 +79,12 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
     if (!current) return reply.code(404).send({ error: 'user not found' });
 
     // Prevent the last admin from being demoted/deactivated (lockout protection).
-    // Block only when the update *actually* changes the role away from admin or
-    // deactivates the account — an email/password-only edit must not 409 (P2.2).
+    // Applied to self-edits too (an admin demoting themselves is the classic
+    // lockout path), and only when the update *actually* changes the role away
+    // from admin or deactivates the account (P2.2 email-only edits stay fine).
     const demotes = body.role !== undefined && body.role !== 'admin';
     const deactivates = body.isActive === false;
-    if (params.id !== authUser(request).id && current.role === 'admin' && (demotes || deactivates)) {
+    if (current.role === 'admin' && (demotes || deactivates)) {
       const admins = await app.db.query<{ id: number }>(
         "SELECT id FROM users WHERE role = 'admin' AND is_active = 1",
       );
@@ -106,21 +107,38 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
       sets.push('is_active = ?');
       values.push(body.isActive ? 1 : 0);
     }
+    if (body.isActive === false) {
+      // Bump the epoch as well: otherwise a deactivated user's still-valid
+      // access token would work again if the account is later reactivated.
+      sets.push('token_epoch = token_epoch + 1');
+    }
     if (body.password) {
       sets.push('password_hash = ?');
       values.push(hashPassword(body.password));
+      // Invalidate outstanding access tokens immediately (epoch check)…
+      sets.push('token_epoch = token_epoch + 1');
     }
     if (sets.length === 0) return reply.send({ ok: true });
     sets.push('updated_at = ?');
     values.push(new Date().toISOString());
     values.push(params.id);
-    await app.db.execute(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, values);
+    const revokeTokens = Boolean(body.password) || body.isActive === false;
+    await app.db.transaction(async (tx) => {
+      await tx.execute(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`, values);
+      // …and revoke all refresh tokens on password change / deactivation so
+      // the target cannot mint a new access token from an old session.
+      if (revokeTokens) {
+        await tx.execute('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?', [params.id]);
+      }
+    });
     // Drop the cached session so a role change / deactivation / password
     // rotation takes effect on the target's NEXT request — the session cache
     // (30 s TTL) would otherwise keep the old role or is_active flag alive
     // (P1.3 promises deactivation is immediate).
     invalidateUserSession(app.db, params.id);
-    await auditRequest(app, request, 'users.update', 'user', params.id, body);
+    const auditDetails = { ...body } as Record<string, unknown>;
+    if (auditDetails.password !== undefined) auditDetails.password = '[redacted]';
+    await auditRequest(app, request, 'users.update', 'user', params.id, auditDetails);
     return reply.send({ ok: true });
   });
 

@@ -260,6 +260,23 @@ describe('docker hosts API', () => {
     const query = mock.logQueries.at(-1);
     expect(query).toBeDefined();
     expect(query!.timestamps).toBe('false');
+
+    // Explicit "false" must stay false (z.coerce.boolean treated it as true).
+    const explicit = await t.app.inject({
+      method: 'GET',
+      url: `/api/docker/hosts/${hostId}/containers/abc123def456/logs?timestamps=false`,
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    expect(explicit.statusCode).toBe(200);
+    expect(mock.logQueries.at(-1)!.timestamps).toBe('false');
+
+    // Garbage booleans are rejected instead of silently coerced.
+    const bad = await t.app.inject({
+      method: 'GET',
+      url: `/api/docker/hosts/${hostId}/containers/abc123def456/logs?timestamps=maybe`,
+      headers: { authorization: `Bearer ${admin.accessToken}` },
+    });
+    expect(bad.statusCode).toBe(400);
   });
 
   it('defaults tlsRejectUnauthorized to true and allows opt-out (P1.5)', async () => {

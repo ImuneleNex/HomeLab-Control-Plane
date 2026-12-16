@@ -184,7 +184,8 @@ describe('database migrations', () => {
 
   it(`deduplicates legacy duplicate device IPs when 006 applies (${driver})`, async () => {
     const legacy = await freshDb();
-    await runMigrations(legacy, driver); // 1..8
+    await runMigrations(legacy, driver); // 1..9
+    await rollbackLast(legacy, driver); // 009
     await rollbackLast(legacy, driver); // 008
     await rollbackLast(legacy, driver); // 007
     await rollbackLast(legacy, driver); // 006 → 005-era schema (no UNIQUE ip yet)
@@ -233,7 +234,13 @@ describe('database migrations', () => {
       { version: 6, name: 'fk_unique' },
       { version: 7, name: 'indexes' },
       { version: 8, name: 'alerts_source_text' },
+      { version: 9, name: 'refresh_token_families' },
     ]);
+  });
+
+  it(`adds refresh token family column and index (009) (${driver})`, async () => {
+    expect(await columnNames(db, 'refresh_tokens')).toContain('family_id');
+    expect(await indexNames(db, 'refresh_tokens')).toContain('idx_refresh_tokens_family');
   });
 
   it(`widens alerts.source_id to TEXT for polymorphic sources (008) (${driver})`, async () => {
@@ -267,6 +274,7 @@ describe('migration rollback (down scripts)', () => {
   it(`reverses the topology fixes schema on rollback (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 009
     await rollbackLast(db, driver); // 008
     await rollbackLast(db, driver); // 007
     await rollbackLast(db, driver); // 006
@@ -274,12 +282,13 @@ describe('migration rollback (down scripts)', () => {
     await rollbackLast(db, driver); // 004
     await rollbackLast(db, driver); // 003
 
-    // Markers for 007, 006, 005, 004 and 003 are gone.
+    // Markers for 009, 008, 007, 006, 005, 004 and 003 are gone.
     const rows = await db.query<{ version: number }>('SELECT version FROM schema_migrations');
     expect(rows).toEqual([
       { version: 1 },
       { version: 2 },
     ]);
+    expect(await columnNames(db, 'refresh_tokens')).not.toContain('family_id');
 
     // Columns added by 005 are dropped.
     expect(await columnNames(db, 'alerts')).not.toContain('acknowledged_at');
@@ -306,6 +315,7 @@ describe('migration rollback (down scripts)', () => {
   it(`reverses the topology upgrade schema on a second rollback (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 009
     await rollbackLast(db, driver); // 008
     await rollbackLast(db, driver); // 007
     await rollbackLast(db, driver); // 006
@@ -344,6 +354,7 @@ describe('migration rollback (down scripts)', () => {
   it(`re-applies rolled back migrations cleanly (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 009
     await rollbackLast(db, driver); // 008
     await rollbackLast(db, driver); // 007
     await rollbackLast(db, driver); // 006
@@ -353,7 +364,7 @@ describe('migration rollback (down scripts)', () => {
     await rollbackLast(db, driver); // 002
 
     const applied = await runMigrations(db, driver);
-    expect(applied).toEqual(['2_topology_upgrade', '3_topology_fixes', '4_security', '5_alert_ack', '6_fk_unique', '7_indexes', '8_alerts_source_text']);
+    expect(applied).toEqual(['2_topology_upgrade', '3_topology_fixes', '4_security', '5_alert_ack', '6_fk_unique', '7_indexes', '8_alerts_source_text', '9_refresh_token_families']);
 
     const nodeCols = await columnNames(db, 'topology_nodes');
     expect(nodeCols).toContain('hidden');
@@ -368,6 +379,7 @@ describe('migration rollback (down scripts)', () => {
   it(`rolls back the full schema to an empty database (${driver})`, async () => {
     const db = await freshDb();
     await runMigrations(db, driver);
+    await rollbackLast(db, driver); // 009
     await rollbackLast(db, driver); // 008
     await rollbackLast(db, driver); // 007
     await rollbackLast(db, driver); // 006

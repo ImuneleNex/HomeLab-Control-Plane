@@ -178,9 +178,19 @@ export class DockerHostService {
     }
   }
 
-  /** Local engine (from compose deployment) if socket exists. */
-  static localClient(socketPath: string): Docker {
-    return new Docker({ socketPath });
+  /** Local engine (from compose deployment). Accepts a unix socket path or an
+   *  http(s)/tcp URL (e.g. the docker-socket-proxy sidecar). */
+  static localClient(socketPathOrUrl: string): Docker {
+    if (/^(?:https?|tcp):\/\//i.test(socketPathOrUrl)) {
+      const url = new URL(socketPathOrUrl.replace(/^tcp:/i, 'http:'));
+      const tls = url.protocol === 'https:';
+      return new Docker({
+        host: url.hostname.replace(/^\[|\]$/g, ''),
+        port: Number(url.port || (tls ? 443 : 2375)),
+        protocol: tls ? 'https' : 'http',
+      });
+    }
+    return new Docker({ socketPath: socketPathOrUrl });
   }
 }
 

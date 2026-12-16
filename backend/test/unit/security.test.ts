@@ -76,7 +76,12 @@ describe('SSRF guard', () => {
   it('blocks localhost name variants and IPv6 multicast', () => {
     expect(isBlockedTarget('localhost.').blocked).toBe(true);
     expect(isBlockedTarget('LOCALHOST').blocked).toBe(true);
+    expect(isBlockedTarget('api.localhost').blocked).toBe(true);
+    expect(isBlockedTarget('api.localhost.').blocked).toBe(true);
     expect(isBlockedTarget('ff02::1').blocked).toBe(true);
+    // fe80::/10 spans fe80..febf — not just the fe80: prefix.
+    expect(isBlockedTarget('febf::1').blocked).toBe(true);
+    expect(isBlockedTarget('fec0::1').blocked).toBe(false);
   });
 
   it('still allows ordinary hosts and mapped private ranges', () => {
@@ -127,6 +132,7 @@ describe('RBAC', () => {
         'events:read',
         'monitoring:manage',
         'monitoring:read',
+        'monitoring:token:rotate',
         'storage:read',
         'system:read',
         'topology:read',

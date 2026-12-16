@@ -46,22 +46,16 @@ describe('users API', () => {
     // Register a fresh admin and deactivate the seeded `admin` directly, so the
     // new account is the ONLY active admin. A different actor (the new admin)
     // trying to demote the deactivated `admin` must still get 409.
+    // registerUser promotes before logging in, so this token already carries
+    // the admin role and saves a login (the per-IP login limit is tight).
     const actor = await registerUser(t.app, 'p2demote', 'admin');
     await t.app.db.execute("UPDATE users SET is_active = 0 WHERE username = 'admin'");
-
-    const actorLogin = await t.app.inject({
-      method: 'POST',
-      url: '/api/auth/login',
-      payload: { username: 'p2demote', password: actor.password },
-    });
-    expect(actorLogin.statusCode).toBe(200);
-    const actorBody = JSON.parse(actorLogin.body) as { accessToken: string };
 
     const target = await userIdFor('admin');
     const res = await t.app.inject({
       method: 'PUT',
       url: `/api/users/${target}`,
-      headers: { authorization: `Bearer ${actorBody.accessToken}` },
+      headers: { authorization: `Bearer ${actor.accessToken}` },
       payload: { role: 'viewer' },
     });
     expect(res.statusCode).toBe(409);

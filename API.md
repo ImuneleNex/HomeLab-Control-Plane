@@ -22,12 +22,18 @@
 
 | Метод | Путь | Описание |
 |---|---|---|
-| POST | `/api/auth/login` | `{username, password}` → `{accessToken, refreshToken, user}` |
-| POST | `/api/auth/register` | `{username, password, email?}` → 201, если `ALLOW_REGISTRATION=true` |
-| POST | `/api/auth/refresh` | `{refreshToken}` → новая пара токенов (ротация: старый инвалидируется) |
-| POST | `/api/auth/logout` | `{refreshToken}` → ревокация |
+| POST | `/api/auth/login` | `{username, password}` → `{accessToken, user}` + `Set-Cookie: hlp_refresh=…` |
+| POST | `/api/auth/register` | `{username, password, email?}` → 201 `{accessToken, user}` + cookie, если `ALLOW_REGISTRATION=true` |
+| POST | `/api/auth/refresh` | без тела, refresh-токен берётся из HttpOnly-cookie → `{accessToken, user}` + новая cookie (ротация) |
+| POST | `/api/auth/logout` | без тела, refresh-токен из cookie → ревокация + очистка cookie (`Max-Age=0`) |
 | GET | `/api/auth/me` | текущий пользователь `{user}` |
 | GET | `/api/auth/capabilities` | `{registration, providers}` (без авторизации) |
+
+Refresh-токен **никогда не возвращается в JSON**: он выдаётся только в
+HttpOnly-cookie `hlp_refresh` с `Path=/api/auth`, `SameSite=Strict` и `Secure`
+(при HTTPS / `COOKIE_SECURE=true`). Ротация отзывает предыдущий токен; повтор
+отозванного токена отзывает всё его семейство (`family_id`), не затрагивая
+другие сессии пользователя.
 
 ## Пользователи и аудит (`users:manage`)
 
@@ -144,7 +150,9 @@ laptop | smartphone | printer | ap | iot | camera | vm | unknown`. Тип реб
 (`[a-zA-Z0-9][a-zA-Z0-9_.-]*`); любой другой формат → 400.
 
 `protocol: 'socket'` — `host` должен быть абсолютным путём без сегментов `..`
-(например `/var/run/docker.sock`).
+(например `/var/run/docker.sock`). В docker compose backend не монтирует сокет:
+локальный движок доступен только через фильтрующий сайдкар `docker-socket-proxy`
+(`DOCKER_SOCKET_PATH=http://docker-socket-proxy:2375`, внутренняя сеть `docker-sock`).
 
 Проверка TLS-сертификата хоста (`tlsRejectUnauthorized`) включена по умолчанию;
 передайте `tlsRejectUnauthorized: false` при самоподписанных сертификатах.
@@ -228,7 +236,14 @@ laptop | smartphone | printer | ap | iot | camera | vm | unknown`. Тип реб
 
 ## WebSocket
 
-`GET /api/ws?token=<accessToken>` — хаб событий. Сообщение — `DomainEvent`:
+`GET /api/ws` — хаб событий. Токен **не передаётся в URL/query** (он попадал бы
+в логи прокси); сразу после upgrade клиент отправляет первым сообщением:
+
+```json
+{ "type": "auth", "token": "<accessToken>" }
+```
+
+После успешной аутентификации сервер присылает события (`DomainEvent`):
 
 ```json
 {
@@ -243,8 +258,9 @@ laptop | smartphone | printer | ap | iot | camera | vm | unknown`. Тип реб
 }
 ```
 
-Подключение обрывается при невалидном токене; клиент переподключается с
-экспоненциальной задержкой.
+Соединение без валидного auth-сообщения (или с невалидным токеном) закрывается
+с кодом 4401. Сессия периодически ревалидируется с БД (деактивация/logout
+закрывают сокет); клиент переподключается с экспоненциальной задержкой.
 
 ## Endpoint'ы агента
 

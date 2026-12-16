@@ -23,6 +23,27 @@ export interface TestUser {
   refreshToken: string;
 }
 
+/** Extract the refresh token from a login/register response's Set-Cookie. */
+export function refreshCookieFrom(res: { headers: Record<string, unknown> }): string {
+  const raw = res.headers['set-cookie'];
+  const values = Array.isArray(raw) ? raw.map(String) : raw ? [String(raw)] : [];
+  for (const value of values) {
+    const m = /(?:^|,\s*)hlp_refresh=([^;]*)/.exec(value);
+    if (m && m[1]) {
+      try {
+        return decodeURIComponent(m[1]);
+      } catch {
+        return m[1];
+      }
+    }
+  }
+  throw new Error('no hlp_refresh cookie in response');
+}
+
+export function refreshCookieHeader(token: string): string {
+  return `hlp_refresh=${encodeURIComponent(token)}`;
+}
+
 /**
  * Build a fully wired app against Postgres when DATABASE_URL is set
  * (CI), otherwise an in-memory SQLite database. The Postgres schema is
@@ -86,11 +107,14 @@ export async function registerUser(
   if (login.statusCode !== 200) {
     throw new Error(`login failed for ${username}: ${login.statusCode} ${login.body}`);
   }
-  const body = JSON.parse(login.body) as {
-    accessToken: string;
-    refreshToken: string;
+  const body = JSON.parse(login.body) as { accessToken: string };
+  return {
+    username,
+    password,
+    role,
+    accessToken: body.accessToken,
+    refreshToken: refreshCookieFrom(login),
   };
-  return { username, password, role, accessToken: body.accessToken, refreshToken: body.refreshToken };
 }
 
 /**
@@ -120,6 +144,12 @@ export async function loginAsAdmin(app: FastifyInstance): Promise<TestUser> {
   if (login.statusCode !== 200) {
     throw new Error(`admin login failed: ${login.statusCode} ${login.body}`);
   }
-  const body = JSON.parse(login.body) as { accessToken: string; refreshToken: string };
-  return { username: 'admin', password: 'admin-test-password', role: 'admin', accessToken: body.accessToken, refreshToken: body.refreshToken };
+  const body = JSON.parse(login.body) as { accessToken: string };
+  return {
+    username: 'admin',
+    password: 'admin-test-password',
+    role: 'admin',
+    accessToken: body.accessToken,
+    refreshToken: refreshCookieFrom(login),
+  };
 }

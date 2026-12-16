@@ -1,5 +1,12 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
-import { createTestApp, loginAsAdmin, registerUser, type TestApp, type TestUser } from '../helpers/testApp.js';
+import {
+  createTestApp,
+  loginAsAdmin,
+  refreshCookieHeader,
+  registerUser,
+  type TestApp,
+  type TestUser,
+} from '../helpers/testApp.js';
 
 describe('API security', () => {
   let t: TestApp;
@@ -173,7 +180,7 @@ describe('P1 sensitive-route rate limiting', () => {
       const res = await t.app.inject({
         method: 'POST',
         url: '/api/auth/refresh',
-        payload: { refreshToken: 'bogus-refresh-token-0000' },
+        headers: { cookie: refreshCookieHeader('bogus-refresh-token-0000') },
       });
       codes.push(res.statusCode);
     }
@@ -187,7 +194,7 @@ describe('P1 sensitive-route rate limiting', () => {
       const res = await t.app.inject({
         method: 'POST',
         url: '/api/auth/logout',
-        payload: { refreshToken: 'bogus-refresh-token-0001' },
+        headers: { cookie: refreshCookieHeader('bogus-refresh-token-0001') },
       });
       codes.push(res.statusCode);
     }
@@ -288,7 +295,7 @@ describe('P1 access-token revocation', () => {
     const logout = await t.app.inject({
       method: 'POST',
       url: '/api/auth/logout',
-      payload: { refreshToken: user.refreshToken },
+      headers: { cookie: refreshCookieHeader(user.refreshToken) },
     });
     expect(logout.statusCode).toBe(200);
 
@@ -305,7 +312,7 @@ describe('P1 access-token revocation', () => {
     await t.app.inject({
       method: 'POST',
       url: '/api/auth/logout',
-      payload: { refreshToken: user.refreshToken },
+      headers: { cookie: refreshCookieHeader(user.refreshToken) },
     });
     const relog = await t.app.inject({
       method: 'POST',

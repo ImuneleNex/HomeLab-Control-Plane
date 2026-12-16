@@ -21,6 +21,7 @@ export const PERMISSIONS = {
   'docker:hosts:manage': ['admin'],
   'monitoring:read': ['admin', 'operator', 'viewer'],
   'monitoring:manage': ['admin', 'operator'],
+  'monitoring:token:rotate': ['admin'],
   'storage:read': ['admin', 'operator', 'viewer'],
   'alerts:read': ['admin', 'operator', 'viewer'],
   'alerts:manage': ['admin', 'operator'],

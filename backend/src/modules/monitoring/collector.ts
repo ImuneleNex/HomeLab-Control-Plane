@@ -1,5 +1,5 @@
 import type { MetricSample } from './metrics.service.js';
-import { assertSafeUrl } from '../../security/ssrf.js';
+import { safeFetch } from '../../security/ssrf.js';
 import { logger } from '../../logger.js';
 
 export interface ParsedSeries {
@@ -34,17 +34,47 @@ export function parsePrometheusText(text: string): ParsedSeries[] {
   return series;
 }
 
+const MAX_SCRAPE_BYTES = 5_000_000;
+
 /** Fetch and parse a node_exporter endpoint. */
 export async function scrapeNodeExporter(url: string, timeoutMs = 5000): Promise<ParsedSeries[]> {
-  const check = await assertSafeUrl(url);
-  if (!check.ok) throw new Error(`unsafe scrape target: ${check.reason}`);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: controller.signal });
+    // safeFetch validates the target, pins DNS to the validated addresses and
+    // does not follow redirects (redirect-based SSRF bypass).
+    const res = await safeFetch(url, { signal: controller.signal });
     if (!res.ok) throw new Error(`scrape returned HTTP ${res.status}`);
-    const text = await res.text();
-    if (text.length > 5_000_000) throw new Error('scrape response too large');
+    // Enforce the size limit while reading, not after buffering the whole
+    // body: a malicious/huge target could otherwise exhaust memory first.
+    const declared = Number(res.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > MAX_SCRAPE_BYTES) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error('scrape response too large');
+    }
+    let text: string;
+    if (res.body) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > MAX_SCRAPE_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new Error('scrape response too large');
+        }
+        chunks.push(value);
+      }
+      text = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
+    } else {
+      text = await res.text();
+      if (Buffer.byteLength(text, 'utf8') > MAX_SCRAPE_BYTES) {
+        throw new Error('scrape response too large');
+      }
+    }
     const series = parsePrometheusText(text);
     // An HTTP 200 with an empty body or an HTML error page (proxy, captive
     // portal, load-balancer splash) parses to zero series. Ingesting that

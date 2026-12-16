@@ -8,12 +8,16 @@ import { nowIso } from '../../db/index.js';
 import { logger } from '../../logger.js';
 import { CACHE_KEYS } from '../../cache/responseCache.js';
 
+// Each octet 0-255 (rejects e.g. 999.1.1.1/24); prefix 16-30.
+const OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
+const SCAN_SUBNET_RE = new RegExp(`^${OCTET}(?:\\.${OCTET}){3}\\/(?:1[6-9]|2\\d|30)$`);
+
 const scanSchema = z.object({
   // ping-based scanning supports /16–/30 (see discovery/ping.ts); reject /31,
   // /32 and anything larger than /16 up front so the scanner never fails
   // mid-run — and a /8 request can't allocate 16.7M hosts (P2.23).
   subnets: z
-    .array(z.string().regex(/^\d{1,3}(\.\d{1,3}){3}\/(?:1[6-9]|2\d|30)$/))
+    .array(z.string().regex(SCAN_SUBNET_RE))
     .min(1)
     .max(10)
     .optional(),

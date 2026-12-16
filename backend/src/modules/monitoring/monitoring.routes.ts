@@ -71,7 +71,7 @@ export async function monitoringRoutes(app: FastifyInstance): Promise<void> {
     return reply.send({ ok: true });
   });
 
-  app.post('/api/monitoring/hosts/:id/rotate-token', { preHandler: app.requirePerm('monitoring:manage') }, async (request, reply) => {
+  app.post('/api/monitoring/hosts/:id/rotate-token', { preHandler: app.requirePerm('monitoring:token:rotate') }, async (request, reply) => {
     const params = idParam.parse(request.params);
     const host = await hosts.update(params.id, { rotateToken: true });
     if (!host) return reply.code(404).send({ error: 'host not found' });

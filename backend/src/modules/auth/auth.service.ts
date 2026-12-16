@@ -26,6 +26,16 @@ export interface AuthResult {
 
 const REFRESH_BYTES = 32;
 
+function invalidRefreshTokenError(): Error & { statusCode?: number; code?: string } {
+  const err = new Error('Invalid or expired refresh token') as Error & {
+    statusCode?: number;
+    code?: string;
+  };
+  err.statusCode = 401;
+  err.code = 'INVALID_REFRESH_TOKEN';
+  return err;
+}
+
 export class AuthService {
   constructor(private db: Db) {}
 
@@ -103,34 +113,55 @@ export class AuthService {
     const row = await this.db.queryOne<{
       id: number;
       user_id: number;
+      family_id: string;
       expires_at: string;
       revoked: number;
       username: string;
       role: string;
       is_active: number;
     }>(
-      `SELECT rt.id, rt.user_id, rt.expires_at, rt.revoked, u.username, u.role, u.is_active
+      `SELECT rt.id, rt.user_id, rt.family_id, rt.expires_at, rt.revoked, u.username, u.role, u.is_active
        FROM refresh_tokens rt JOIN users u ON u.id = rt.user_id
        WHERE rt.token_hash = ?`,
       [tokenHash],
     );
-    if (!row || row.revoked || Date.parse(row.expires_at) < Date.now() || !row.is_active) {
-      const err = new Error('Invalid or expired refresh token') as Error & {
-        statusCode?: number;
-        code?: string;
-      };
-      err.statusCode = 401;
-      err.code = 'INVALID_REFRESH_TOKEN';
-      throw err;
+    if (!row || Date.parse(row.expires_at) < Date.now()) {
+      throw invalidRefreshTokenError();
     }
-    // Rotation: revoke this token and issue a new one (prevents replay).
+    if (row.revoked) {
+      // Reuse of an already-rotated/revoked refresh token means it leaked:
+      // kill the token family it belongs to (all its descendants), but leave
+      // the user's other sessions (other families) untouched — otherwise
+      // anyone holding an old token could log the victim out everywhere.
+      await this.revokeFamily(Number(row.user_id), row.family_id);
+      throw invalidRefreshTokenError();
+    }
+    if (!row.is_active) {
+      throw invalidRefreshTokenError();
+    }
+    // Rotation: revoke this token and issue the next one in the same family
+    // (prevents replay). The revoke is a conditional UPDATE inside the
+    // transaction so two concurrent refreshes cannot both rotate the same
+    // token; the loser is treated as token reuse and that family is revoked.
     const newRefresh = randomBytes(REFRESH_BYTES).toString('base64url');
     const cfg = getConfig();
+    let reuseDetected = false;
     await this.db.transaction(async (tx) => {
-      await tx.execute('UPDATE refresh_tokens SET revoked = 1 WHERE id = ?', [row.id]);
+      const claimed = await tx.execute(
+        'UPDATE refresh_tokens SET revoked = 1 WHERE id = ? AND revoked = 0',
+        [row.id],
+      );
+      if (claimed.changes !== 1) {
+        reuseDetected = true;
+        await tx.execute('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ? AND family_id = ?', [
+          row.user_id,
+          row.family_id,
+        ]);
+        return;
+      }
       const next = await tx.query<{ id: number }>(
-        `INSERT INTO refresh_tokens (user_id, token_hash, expires_at, created_at, created_ip, user_agent)
-         VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
+        `INSERT INTO refresh_tokens (user_id, token_hash, expires_at, created_at, created_ip, user_agent, family_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         [
           row.user_id,
           hashToken(newRefresh),
@@ -138,6 +169,7 @@ export class AuthService {
           nowIso(),
           meta.ip,
           meta.userAgent,
+          row.family_id,
         ],
       );
       await tx.execute('UPDATE refresh_tokens SET replaced_by_token_id = ? WHERE id = ?', [
@@ -145,6 +177,9 @@ export class AuthService {
         row.id,
       ]);
     });
+    if (reuseDetected) {
+      throw invalidRefreshTokenError();
+    }
     const user = await this.getUser(row.user_id);
     const epoch = await this.tokenEpoch(row.user_id);
     return {
@@ -154,15 +189,30 @@ export class AuthService {
     };
   }
 
+  /** Revoke every token in one rotation family (replay/concurrency response). */
+  private async revokeFamily(userId: number, familyId: string): Promise<void> {
+    if (!familyId) return;
+    await this.db.execute('UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ? AND family_id = ?', [
+      userId,
+      familyId,
+    ]);
+  }
+
   async logout(rawToken: string): Promise<void> {
     const tokenHash = hashToken(rawToken);
-    const row = await this.db.queryOne<{ user_id: number }>(
-      'SELECT user_id FROM refresh_tokens WHERE token_hash = ?',
+    const row = await this.db.queryOne<{ id: number; user_id: number }>(
+      'SELECT id, user_id FROM refresh_tokens WHERE token_hash = ?',
       [tokenHash],
     );
-    await this.db.execute('UPDATE refresh_tokens SET revoked = 1 WHERE token_hash = ?', [tokenHash]);
+    if (!row) return;
+    const result = await this.db.execute(
+      'UPDATE refresh_tokens SET revoked = 1 WHERE id = ? AND revoked = 0',
+      [row.id],
+    );
     // Bumping token_epoch invalidates every outstanding access token (P1.3).
-    if (row) {
+    // Only an actually-active token triggers it — replaying an old revoked
+    // token must not be usable to kick the legitimate session.
+    if (result.changes > 0) {
       await this.db.execute('UPDATE users SET token_epoch = token_epoch + 1 WHERE id = ?', [row.user_id]);
       invalidateUserSession(this.db, Number(row.user_id));
     }
@@ -189,9 +239,12 @@ export class AuthService {
     const epoch = await this.tokenEpoch(userId);
     const accessToken = signAccessToken({ id: userId, username, role, epoch });
     const refresh = randomBytes(REFRESH_BYTES).toString('base64url');
+    // A login/registration starts a new rotation family. Rotations of this
+    // token keep the family id; replaying an old token revokes only it.
+    const familyId = randomBytes(16).toString('hex');
     await this.db.execute(
-      `INSERT INTO refresh_tokens (user_id, token_hash, expires_at, created_at, created_ip, user_agent)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO refresh_tokens (user_id, token_hash, expires_at, created_at, created_ip, user_agent, family_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
         userId,
         hashToken(refresh),
@@ -199,6 +252,7 @@ export class AuthService {
         nowIso(),
         '',
         '',
+        familyId,
       ],
     );
     const user = await this.getUser(userId);

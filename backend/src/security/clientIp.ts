@@ -16,10 +16,12 @@ import { getConfig } from '../config.js';
  */
 
 const listCache = new Map<string, BlockList | null>();
+const LIST_CACHE_MAX = 100;
 
 export function buildTrustedProxyList(cidrs: string): BlockList | null {
   const cached = listCache.get(cidrs);
   if (cached !== undefined) return cached;
+  if (listCache.size >= LIST_CACHE_MAX) listCache.clear();
   const list = new BlockList();
   const entries = cidrs
     .split(',')
@@ -44,6 +46,29 @@ export function buildTrustedProxyList(cidrs: string): BlockList | null {
   return list;
 }
 
+export function isTrustedProxyPeer(request: FastifyRequest, trustedProxyCidrs = getConfig().TRUSTED_PROXY): boolean {
+  const trusted = buildTrustedProxyList(trustedProxyCidrs);
+  if (!trusted) return false;
+  const peer = request.ip;
+  return trusted.check(peer, isIP(peer) === 6 ? 'ipv6' : 'ipv4');
+}
+
+/**
+ * Whether the original request arrived over HTTPS. `request.protocol` is
+ * derived from the socket (trustProxy is false); X-Forwarded-Proto is trusted
+ * only from a configured proxy peer.
+ */
+export function isHttpsRequest(request: FastifyRequest, trustedProxyCidrs = getConfig().TRUSTED_PROXY): boolean {
+  if (request.protocol === 'https') return true;
+  if (!isTrustedProxyPeer(request, trustedProxyCidrs)) return false;
+  const xfp = request.headers['x-forwarded-proto'];
+  const header = Array.isArray(xfp) ? xfp[xfp.length - 1] : xfp;
+  if (!header) return false;
+  // A proxy chain header may be a comma-separated list; the first hop is the
+  // client-facing protocol.
+  return header.split(',')[0]!.trim().toLowerCase() === 'https';
+}
+
 export function resolveClientIp(request: FastifyRequest, trustedProxyCidrs = getConfig().TRUSTED_PROXY): string {
   const peer = request.ip;
   const trusted = buildTrustedProxyList(trustedProxyCidrs);
@@ -57,7 +82,15 @@ export function resolveClientIp(request: FastifyRequest, trustedProxyCidrs = get
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  const last = hops[hops.length - 1];
-  if (!last || isIP(last) === 0) return peer;
-  return last;
+  // Walk X-Forwarded-For right-to-left, skipping hops that are themselves
+  // trusted proxies. The first untrusted hop is the client; a malformed hop
+  // fails closed to the socket peer (never trust a garbage header).
+  for (let i = hops.length - 1; i >= 0; i--) {
+    const hop = hops[i]!;
+    const family = isIP(hop);
+    if (family === 0) return peer;
+    if (trusted.check(hop, family === 6 ? 'ipv6' : 'ipv4')) continue;
+    return hop;
+  }
+  return peer;
 }

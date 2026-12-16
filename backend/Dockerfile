@@ -34,9 +34,9 @@ COPY --from=build /app/dist ./dist
 # libcap provides setcap on alpine.
 RUN apk add --no-cache libcap && setcap cap_net_raw=+ep /usr/local/bin/node
 
-# Local Docker engine access (optional, read-only).
-VOLUME ["/var/run/docker.sock"]
-
+# The host Docker socket is never mounted into this image/container: in
+# docker compose the backend reaches Docker only through the filtered
+# docker-socket-proxy sidecar (DOCKER_SOCKET_PATH=http://docker-socket-proxy:2375).
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://127.0.0.1:8080/api/health || exit 1

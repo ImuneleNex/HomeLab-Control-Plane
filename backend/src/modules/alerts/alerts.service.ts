@@ -5,7 +5,7 @@ import { MetricsService } from '../monitoring/metrics.service.js';
 import { DevicesService, type DeviceRecord } from '../devices/devices.service.js';
 import { StorageService } from '../storage/storage.service.js';
 import { encryptSecret, decryptSecret } from '../../security/encryption.js';
-import { assertSafeUrl, assertSafeUrlShape } from '../../security/ssrf.js';
+import { assertSafeUrlShape, safeFetch, type SafeFetchInit } from '../../security/ssrf.js';
 import { logger } from '../../logger.js';
 
 export type AlertSeverity = 'info' | 'warning' | 'critical';
@@ -182,8 +182,17 @@ export class AlertsService {
     const result = await this.db.execute('DELETE FROM alert_rules WHERE id = ?', [id]);
     if (result.changes > 0) {
       await this.db.execute('UPDATE alerts SET rule_id = NULL WHERE rule_id = ?', [id]);
+      this.clearSustainedForRule(id);
     }
     return result.changes > 0;
+  }
+
+  /** Drop sustained-condition state once a rule is gone (bounds the map). */
+  private clearSustainedForRule(ruleId: number): void {
+    const prefixes = [`metric:${ruleId}:`, `device:${ruleId}:`, `storage:${ruleId}:`, `docker:${ruleId}:`];
+    for (const key of this.sustained.keys()) {
+      if (prefixes.some((p) => key.startsWith(p))) this.sustained.delete(key);
+    }
   }
 
   async getRule(id: number): Promise<AlertRule | undefined> {
@@ -629,31 +638,35 @@ export class AlertsService {
   }
 
   async notifyChannels(alert: { id: number; message: string; severity: AlertSeverity; data?: Record<string, unknown> }): Promise<void> {
-    const channels = await this.listChannels();
-    for (const channel of channels.filter((c) => c.enabled)) {
-      try {
-        await this.sendToChannel(channel, {
-          title: `Алерт #${alert.id}`,
-          severity: alert.severity,
-          message: alert.message,
-          data: alert.data,
-        });
-        await this.db.execute('INSERT INTO notifications (alert_id, channel_id, status, sent_at) VALUES (?, ?, ?, ?)', [
-          alert.id,
-          channel.id,
-          'sent',
-          nowIso(),
-        ]);
-      } catch (err) {
-        await this.db.execute('INSERT INTO notifications (alert_id, channel_id, status, error) VALUES (?, ?, ?, ?)', [
-          alert.id,
-          channel.id,
-          'failed',
-          (err as Error).message.slice(0, 500),
-        ]);
-        logger.warn({ channel: channel.name, err: (err as Error).message }, 'notification failed');
-      }
-    }
+    const channels = (await this.listChannels()).filter((c) => c.enabled);
+    // Deliver in parallel so one slow/hanging channel does not delay the rest
+    // (each send is individually bounded by notifyFetch's 5 s timeout).
+    await Promise.all(
+      channels.map(async (channel) => {
+        try {
+          await this.sendToChannel(channel, {
+            title: `Алерт #${alert.id}`,
+            severity: alert.severity,
+            message: alert.message,
+            data: alert.data,
+          });
+          await this.db.execute('INSERT INTO notifications (alert_id, channel_id, status, sent_at) VALUES (?, ?, ?, ?)', [
+            alert.id,
+            channel.id,
+            'sent',
+            nowIso(),
+          ]);
+        } catch (err) {
+          await this.db.execute('INSERT INTO notifications (alert_id, channel_id, status, error) VALUES (?, ?, ?, ?)', [
+            alert.id,
+            channel.id,
+            'failed',
+            (err as Error).message.slice(0, 500),
+          ]);
+          logger.warn({ channel: channel.name, err: (err as Error).message }, 'notification failed');
+        }
+      }),
+    );
   }
 
   async sendToChannel(channel: NotificationChannelRecord, payload: { title: string; severity: AlertSeverity; message: string; data?: unknown }): Promise<void> {
@@ -662,8 +675,11 @@ export class AlertsService {
       const chatId = String(channel.config['chatId'] ?? '');
       if (!token || !chatId) throw new Error('telegram channel missing botToken/chatId');
       const text = `⚠️ *${payload.title}*\n${payload.message}`;
+      // Build the URL safely: encoding the token prevents an `@`/`/` in the
+      // stored secret from changing the host (SSRF via botToken).
+      const telegramUrl = `https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`;
       // P2.16: an unresponsive Telegram API must not hang the alert pipeline.
-      const res = await notifyFetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      const res = await notifyFetch(telegramUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'Markdown' }),
@@ -673,10 +689,9 @@ export class AlertsService {
     }
     if (channel.type === 'webhook') {
       const url = String(channel.config['url'] ?? '');
-      const check = await assertSafeUrl(url);
-      if (!check.ok) throw new Error(`unsafe webhook url: ${check.reason}`);
       // P2.16: same hard timeout for webhooks — a dead receiver is recorded as
-      // 'failed' instead of blocking alert evaluation forever.
+      // 'failed' instead of blocking alert evaluation forever. safeFetch
+      // re-validates the URL, pins DNS and rejects redirects.
       const res = await notifyFetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -692,8 +707,8 @@ export class AlertsService {
 /** P2.16: fetch with a bounded timeout so stuck notification targets fail fast. */
 const NOTIFY_TIMEOUT_MS = 5000;
 
-async function notifyFetch(url: string, init: RequestInit): Promise<Response> {
-  return fetch(url, { ...init, signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS) });
+async function notifyFetch(url: string, init: SafeFetchInit): Promise<Response> {
+  return safeFetch(url, { ...init, signal: AbortSignal.timeout(NOTIFY_TIMEOUT_MS) });
 }
 
 // ---------- helpers ----------

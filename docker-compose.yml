@@ -2,7 +2,9 @@
 # HomeLab Control Plane — full stack
 #   docker compose up -d --build
 # Copy .env.example → .env and fill in JWT_SECRET, ENCRYPTION_KEY,
-# ADMIN_PASSWORD before starting.
+# ADMIN_PASSWORD and POSTGRES_PASSWORD before starting.
+# Only the frontend (nginx) publishes a port; the API stays on the
+# private compose network behind the nginx reverse proxy.
 # ─────────────────────────────────────────────────────────────
 
 services:
@@ -11,7 +13,7 @@ services:
     container_name: homelab-postgres
     environment:
       POSTGRES_USER: homelab
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-homelab}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_DB: homelab
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -21,7 +23,9 @@ services:
       timeout: 5s
       retries: 10
     restart: unless-stopped
-    networks: [homelab]
+    networks:
+      homelab:
+        ipv4_address: 172.30.0.10
 
   backend:
     build: ./backend
@@ -31,12 +35,17 @@ services:
       API_HOST: 0.0.0.0
       API_PORT: 8080
       DB_DRIVER: postgres
-      DATABASE_URL: postgres://homelab:${POSTGRES_PASSWORD:-homelab}@postgres:5432/homelab
+      DATABASE_URL: "postgres://homelab:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/homelab"
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required (openssl rand -hex 32)}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is required (64 hex chars)}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required (min 8 chars)}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      # nginx is the only hop in front of the API and has a fixed address on
+      # the private compose network, so trust exactly that one proxy IP.
+      # If 172.30.0.0/24 collides with your LAN, change the network subnet and
+      # the static addresses above together with this value.
+      TRUSTED_PROXY: ${TRUSTED_PROXY:-172.30.0.12/32}
       DISCOVERY_SUBNETS: ${DISCOVERY_SUBNETS:-192.168.1.0/24}
       DISCOVERY_PING_TIMEOUT_MS: 400
       DISCOVERY_CONCURRENCY: 50
@@ -48,24 +57,73 @@ services:
       ALERT_EVALUATION_INTERVAL_MS: 15000
       LOG_LEVEL: info
       LOG_PRETTY: 'true'
-      DOCKER_SOCKET_PATH: /var/run/docker.sock
-    ports:
-      - "${API_PORT:-8080}:8080"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    # The backend runs as an unprivileged `node` user; add the host's docker
-    # group GID as a supplementary group so it can talk to the mounted socket.
-    # Find yours with: stat -c '%g' /var/run/docker.sock
-    group_add:
-      # GID of the host's docker group so the unprivileged backend can use the
-      # mounted read-only socket. Find yours with: stat -c '%g' /var/run/docker.sock
-      # (the deployed box documented in DEPLOY-192.168.1.67.md uses 989).
-      - "${DOCKER_GROUP_GID:-989}"
+      # 'auto' marks the HttpOnly refresh cookie Secure when the request is
+      # HTTPS (directly or via nginx's trusted X-Forwarded-Proto).
+      COOKIE_SECURE: ${COOKIE_SECURE:-auto}
+      # Docker API is reached through the filtered socket-proxy sidecar on a
+      # private internal network; the backend never mounts docker.sock.
+      DOCKER_SOCKET_PATH: http://docker-socket-proxy:2375
+    # No `ports:` — the API must only be reachable through the frontend nginx
+    # reverse proxy, never published directly on the host.
+    expose:
+      - "8080"
     depends_on:
       postgres:
         condition: service_healthy
     restart: unless-stopped
-    networks: [homelab]
+    networks:
+      homelab:
+        ipv4_address: 172.30.0.11
+      docker-sock: {}
+
+  # Filtered Docker Engine API proxy. Only this container mounts the host
+  # socket (ro); it is attached solely to the private `docker-sock` network
+  # shared with the backend. The backend talks to a whitelisted subset of the
+  # Docker API (containers/images/networks/volumes/info) instead of holding
+  # root-equivalent access to the daemon socket.
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:3.4
+    container_name: homelab-docker-proxy
+    environment:
+      # API sections the backend uses.
+      CONTAINERS: 1
+      IMAGES: 1
+      NETWORKS: 1
+      VOLUMES: 1
+      INFO: 1
+      PING: 1
+      VERSION: 1
+      # Non-GET methods are needed for start/stop/restart/pause/unpause/remove.
+      POST: 1
+      ALLOW_START: 1
+      ALLOW_STOP: 1
+      ALLOW_RESTARTS: 1
+      ALLOW_PAUSE: 1
+      ALLOW_UNPAUSE: 1
+      # Explicitly denied: never expose these even if a base image default
+      # changes.
+      AUTH: 0
+      BUILD: 0
+      COMMIT: 0
+      CONFIGS: 0
+      DISTRIBUTION: 0
+      EVENTS: 0
+      EXEC: 0
+      NODES: 0
+      PLUGINS: 0
+      SECRETS: 0
+      SERVICES: 0
+      SESSION: 0
+      SWARM: 0
+      SYSTEM: 0
+      TASKS: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    expose:
+      - "2375"
+    restart: unless-stopped
+    networks:
+      docker-sock: {}
 
   frontend:
     build: ./frontend
@@ -77,10 +135,19 @@ services:
     depends_on:
       - backend
     restart: unless-stopped
-    networks: [homelab]
+    networks:
+      homelab:
+        ipv4_address: 172.30.0.12
 
 volumes:
   pgdata:
 
 networks:
   homelab:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+  # No external connectivity: only the backend and the Docker socket proxy
+  # are attached, so the proxy is not reachable from the frontend or LAN.
+  docker-sock:
+    internal: true

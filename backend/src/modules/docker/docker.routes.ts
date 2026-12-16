@@ -38,10 +38,15 @@ const containerActionSchema = z.object({
   timeout: z.coerce.number().int().min(0).max(120).optional(),
 });
 
+// Strict query-boolean parser: z.coerce.boolean() treats the string "false"
+// as truthy (Boolean("false") === true), so `?force=false` enabled force.
+const queryBoolDefault = (value: boolean) =>
+  z.enum(['true', 'false']).default(value ? 'true' : 'false').transform((v) => v === 'true');
+
 const logsQuery = z.object({
   tail: z.coerce.number().int().min(1).max(5000).default(200),
   since: z.coerce.number().int().optional(),
-  timestamps: z.coerce.boolean().default(false),
+  timestamps: queryBoolDefault(false),
 });
 
 export async function dockerRoutes(app: FastifyInstance): Promise<void> {
@@ -84,7 +89,7 @@ export async function dockerRoutes(app: FastifyInstance): Promise<void> {
   // ---- Container introspection (readers + operators) ----
   app.get('/api/docker/hosts/:id/containers', { preHandler: app.requirePerm('docker:read') }, async (request, reply) => {
     const params = idParam.parse(request.params);
-    const q = z.object({ all: z.coerce.boolean().default(true) }).parse(request.query);
+    const q = z.object({ all: queryBoolDefault(true) }).parse(request.query);
     const docker = await hosts.clientFor(params.id);
     const containers = (await docker.listContainers({ all: q.all })) as unknown as Array<Record<string, unknown>>;
     const host = (await hosts.get(params.id))!;
@@ -121,9 +126,12 @@ export async function dockerRoutes(app: FastifyInstance): Promise<void> {
       timestamps: q.timestamps,
     });
     const chunks: Buffer[] = [];
+    let size = 0;
     for await (const chunk of stream) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-      if (chunks.reduce((s, c) => s + c.length, 0) > 512_000) break;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      chunks.push(buf);
+      size += buf.length;
+      if (size > 512_000) break;
     }
     const raw = Buffer.concat(chunks).toString('utf8');
     return reply.send({ logs: demuxDockerLogs(raw) });
@@ -183,7 +191,7 @@ export async function dockerRoutes(app: FastifyInstance): Promise<void> {
 
   app.delete('/api/docker/hosts/:id/containers/:cid', control, async (request, reply) => {
     const params = cidParam.parse(request.params);
-    const q = z.object({ force: z.coerce.boolean().default(false), v: z.coerce.boolean().default(false) }).parse(request.query);
+    const q = z.object({ force: queryBoolDefault(false), v: queryBoolDefault(false) }).parse(request.query);
     const docker = await hosts.clientFor(params.id);
     await docker.getContainer(params.cid).remove({ force: q.force, v: q.v });
     await auditRequest(app, request, 'docker.container.remove', 'docker_container', params.cid);
