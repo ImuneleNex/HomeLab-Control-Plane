@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeAll, afterAll } from 'vitest';
+import { describe, expect, it, beforeAll, afterAll, vi } from 'vitest';
 import http from 'node:http';
 import os from 'node:os';
 import { createTestApp, ensureManagedHost, loginAsAdmin, registerUser, type TestApp, type TestUser } from '../helpers/testApp.js';
