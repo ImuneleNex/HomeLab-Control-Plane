@@ -9,7 +9,7 @@ import type { DiscoveredDevice, DeviceStatus, DeviceType } from '../../discovery
 import { PingProbe } from '../../discovery/ping.js';
 import { SystemExecutor, type Executor } from '../../discovery/executor.js';
 import { reverseLookup } from '../../discovery/dns.js';
-import { deriveSubnet } from '../topology/topology.service.js';
+import { deriveSubnet } from '../topology/topology.mappers.js';
 import { logger } from '../../logger.js';
 
 export interface DeviceRecord {
