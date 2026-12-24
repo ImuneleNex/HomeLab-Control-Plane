@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { AlertsService, validateCondition } from './alerts.service.js';
+import { AlertsService } from './alerts.service.js';
+import { validateCondition } from './alerts.conditions.js';
 import { auditRequest } from '../../plugins/auth.js';
 import { hasPermission } from '../../security/rbac.js';
 
