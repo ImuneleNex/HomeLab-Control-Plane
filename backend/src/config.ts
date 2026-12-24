@@ -1,6 +1,13 @@
 import { z } from 'zod';
 
 /**
+ * Well-known development default for ADMIN_PASSWORD. Production refuses it
+ * (see superRefine below); every other environment logs a loud startup
+ * warning when it is still in use.
+ */
+export const DEFAULT_ADMIN_PASSWORD = 'change-me-strong-password';
+
+/**
  * Centralized, validated configuration loaded from environment variables.
  * All modules read config through this object — never process.env directly.
  */
@@ -40,7 +47,7 @@ const EnvSchema = z
       .default('false')
       .transform((v) => v === 'true'),
     ADMIN_USERNAME: z.string().min(3).default('admin'),
-    ADMIN_PASSWORD: z.string().min(8).default('change-me-strong-password'),
+    ADMIN_PASSWORD: z.string().min(8).default(DEFAULT_ADMIN_PASSWORD),
     TRUSTED_PROXY: z.string().default(''),
 
     LOG_LEVEL: z
@@ -85,7 +92,7 @@ const EnvSchema = z
     }
     // In production the admin password must be set explicitly; the dev
     // default is a fatal misconfiguration there (P1.6).
-    if (data.NODE_ENV === 'production' && data.ADMIN_PASSWORD === 'change-me-strong-password') {
+    if (data.NODE_ENV === 'production' && data.ADMIN_PASSWORD === DEFAULT_ADMIN_PASSWORD) {
       ctx.addIssue({
         code: 'custom',
         path: ['ADMIN_PASSWORD'],
