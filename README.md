@@ -137,6 +137,9 @@ homelab-control-plane/
 │       ├── topology/   # topology map components (nodes, layout, export/import)
 │       └── ws/         # WebSocket event subscription
 ├── agent/              # metrics agent (zero external dependencies)
+├── rust/               # Rust workspace: homelab-agent (single-binary agent
+│                       # port, no Node.js on the target) + homelab-scan
+│                       # (raw-ICMP subnet scanner, optional SCAN_BINARY)
 ├── docker-compose.yml  # postgres + backend + frontend + docker-socket-proxy
 ├── Makefile            # handy commands
 ├── ARCHITECTURE.md     # architecture, components, data flows, DB
@@ -292,6 +295,10 @@ homelab-control-plane/
 │       ├── topology/   # компоненты карты топологии (узлы, раскладка, экспорт/импорт)
 │       └── ws/         # WebSocket-подписка на события
 ├── agent/              # агент метрик (ноль внешних зависимостей)
+├── rust/               # Rust-воркспейс: homelab-agent (порт агента одним
+│                       # бинарником, без Node.js на целевом хосте) +
+│                       # homelab-scan (raw-ICMP сканер подсетей, опциональный
+│                       # SCAN_BINARY)
 ├── docker-compose.yml  # postgres + backend + frontend + docker-socket-proxy
 ├── Makefile            # удобные команды
 ├── ARCHITECTURE.md     # архитектура, компоненты, потоки данных, БД
