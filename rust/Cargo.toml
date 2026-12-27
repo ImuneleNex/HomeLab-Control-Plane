@@ -1,0 +1,24 @@
+# ─────────────────────────────────────────────────────────────
+# HomeLab Control Plane — Rust workspace.
+#
+#   agent — homelab-agent: single-binary metrics agent (no Node.js
+#           needed on the target host); wire-compatible with the
+#           Node.js agent in ../agent.
+#   scan  — homelab-scan: raw-ICMP subnet scanner CLI used by the
+#           backend as an optional accelerator (SCAN_BINARY) for
+#           discovery sweeps, with system-ping fallback.
+# ─────────────────────────────────────────────────────────────
+
+[workspace]
+resolver = "2"
+members = ["agent", "scan"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/ImuneleNex/HomeLab-Control-Plane"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "signal"] }
