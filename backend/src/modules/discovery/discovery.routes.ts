@@ -32,6 +32,7 @@ export async function discoveryRoutes(app: FastifyInstance): Promise<void> {
       enabled: Boolean(cfg.SNMP_COMMUNITY),
       community: cfg.SNMP_COMMUNITY || 'public',
     },
+    scanBinary: cfg.SCAN_BINARY || undefined,
   };
   const scanner = new NetworkScanner(deps);
   const devices = new DevicesService(app.db, app.ctx.events);
@@ -90,6 +91,7 @@ async function startScan(app: FastifyInstance, subnets: string[], withSnmp: bool
   void (async () => {
     const scanner = new NetworkScanner({
       snmp: { enabled: withSnmp, community: getConfig().SNMP_COMMUNITY || 'public' },
+      scanBinary: getConfig().SCAN_BINARY || undefined,
     });
     try {
       const cfg = getConfig();

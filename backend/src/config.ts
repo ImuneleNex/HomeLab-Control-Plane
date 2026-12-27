@@ -58,6 +58,13 @@ const EnvSchema = z
     DISCOVERY_SUBNETS: z.string().default('192.168.1.0/24'),
     DISCOVERY_PING_TIMEOUT_MS: z.coerce.number().int().min(50).max(5000).default(400),
     DISCOVERY_CONCURRENCY: z.coerce.number().int().min(1).max(500).default(50),
+    /**
+     * Optional path to the homelab-scan binary (rust/scan). When set, subnet
+     * sweeps run through it (one process, raw ICMP) instead of spawning the
+     * system `ping` binary per host; any sidecar failure falls back to the
+     * system-ping sweep. Linux only — leave empty elsewhere.
+     */
+    SCAN_BINARY: z.string().default(''),
     /** P2.22: how many SNMP enrichment probes may run concurrently during a scan. */
     DISCOVERY_SNMP_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(16),
     /** Optional SNMP community string — when set, SNMP link discovery is enabled (P2.14). */

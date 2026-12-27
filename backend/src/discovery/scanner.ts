@@ -23,6 +23,8 @@ export interface DiscoveryDeps {
   platform?: NodeJS.Platform;
   /** P2.22: inject a probe (tests measure SNMP concurrency without net-snmp). */
   snmpProbe?: SnmpProbeLike;
+  /** Optional path to the homelab-scan sidecar (SCAN_BINARY config); empty = system ping. */
+  scanBinary?: string;
 }
 
 export class NetworkScanner {
@@ -33,7 +35,7 @@ export class NetworkScanner {
 
   constructor(deps: DiscoveryDeps = {}) {
     this.executor = deps.executor ?? new SystemExecutor();
-    this.ping = new PingProbe(this.executor);
+    this.ping = new PingProbe(this.executor, deps.scanBinary ?? '');
     this.arp = new ArpTable(this.executor);
     this.snmp = deps.snmpProbe ?? new SnmpProbe(deps.snmp ?? { enabled: false });
   }

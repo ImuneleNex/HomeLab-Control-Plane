@@ -14,14 +14,15 @@ export interface CommandResult {
 }
 
 export interface Executor {
-  run(cmd: string, args: string[]): Promise<CommandResult>;
+  /** Run a command; `timeoutMs` overrides the default 5 s per-command cap. */
+  run(cmd: string, args: string[], timeoutMs?: number): Promise<CommandResult>;
 }
 
 export class SystemExecutor implements Executor {
-  async run(cmd: string, args: string[]): Promise<CommandResult> {
+  async run(cmd: string, args: string[], timeoutMs?: number): Promise<CommandResult> {
     try {
       const { stdout, stderr } = await execFileAsync(cmd, args, {
-        timeout: 5000,
+        timeout: timeoutMs ?? 5000,
         windowsHide: true,
       });
       return { stdout, stderr, code: 0 };

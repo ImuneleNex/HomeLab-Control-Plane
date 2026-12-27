@@ -1,15 +1,53 @@
 import type { Executor } from './executor.js';
 import { logger } from '../logger.js';
 
+/** One sweep result row (sidecar JSON and system-ping paths share this shape). */
+export interface SweepResult {
+  reachable: boolean;
+  latencyMs: number | null;
+}
+
 /**
- * ICMP reachability via the OS `ping` binary. Cross-platform:
+ * Parse `homelab-scan --json` output into an ip → result map. Throws on
+ * anything malformed so the caller can fall back to the system-ping path.
+ */
+export function parseScanOutput(
+  stdout: string,
+): Map<string, SweepResult> {
+  const data = JSON.parse(stdout) as { results?: unknown };
+  if (!data || !Array.isArray(data.results)) {
+    throw new Error('scan output: missing results[]');
+  }
+  const out = new Map<string, SweepResult>();
+  for (const row of data.results as Array<Record<string, unknown>>) {
+    const ip = typeof row?.ip === 'string' ? row.ip : null;
+    if (!ip) continue;
+    const reachable = row.reachable === true;
+    const latencyMs =
+      typeof row.latencyMs === 'number' && Number.isFinite(row.latencyMs) ? row.latencyMs : null;
+    out.set(ip, { reachable, latencyMs });
+  }
+  return out;
+}
+
+/**
+ * ICMP reachability via the OS `ping` binary, or — when a `scanBinary`
+ * (homelab-scan, see rust/scan) is configured — via a single sidecar process
+ * that raw-ICMP-probes the whole list at once. The sidecar path is an
+ * accelerator only: any failure (missing binary, non-zero exit, malformed
+ * output, timeout) falls back to the per-host system-ping sweep.
+ *
+ * Cross-platform system ping:
  *  - Windows:  ping -n 1 -w <timeout> <ip>
  *  - Linux:    ping -c 1 -W <timeout> <ip>
  */
 export class PingProbe {
   private isWin = process.platform === 'win32';
 
-  constructor(private executor: Executor) {}
+  constructor(
+    private executor: Executor,
+    private scanBinary: string = '',
+  ) {}
 
   /** Returns latency in ms and whether the host is reachable. */
   async probe(ip: string, timeoutMs: number): Promise<{ reachable: boolean; latencyMs: number | null }> {
@@ -35,8 +73,20 @@ export class PingProbe {
   async sweep(
     ips: string[],
     opts: { timeoutMs: number; concurrency: number },
-  ): Promise<Map<string, { reachable: boolean; latencyMs: number | null }>> {
-    const results = new Map<string, { reachable: boolean; latencyMs: number | null }>();
+  ): Promise<Map<string, SweepResult>> {
+    // Sidecar accelerator (SCAN_BINARY): one process for the whole sweep
+    // instead of one `ping` spawn per host. Failures degrade to the loop below.
+    if (this.scanBinary && ips.length > 0) {
+      try {
+        return await this.sidecarSweep(ips, opts);
+      } catch (err) {
+        logger.warn(
+          { err: (err as Error).message, bin: this.scanBinary },
+          'scan sidecar failed — falling back to system ping',
+        );
+      }
+    }
+    const results = new Map<string, SweepResult>();
     let idx = 0;
     const workers = Math.max(1, Math.min(opts.concurrency, ips.length || 1));
     const runWorker = async () => {
@@ -52,6 +102,44 @@ export class PingProbe {
       }
     };
     await Promise.all(Array.from({ length: workers }, runWorker));
+    return results;
+  }
+
+  /** Run the scan sidecar over the IP list and normalise its JSON output. */
+  private async sidecarSweep(
+    ips: string[],
+    opts: { timeoutMs: number; concurrency: number },
+  ): Promise<Map<string, SweepResult>> {
+    // Overall budget: per-host timeout × expected waves + slack, clamped so a
+    // huge sweep cannot outlive the request handler forever.
+    const waves = ips.length / Math.max(1, opts.concurrency);
+    const timeoutMs = Math.min(
+      120_000,
+      Math.max(15_000, Math.round(opts.timeoutMs * 2 + waves * opts.timeoutMs * 3 + 5_000)),
+    );
+    const res = await this.executor.run(
+      this.scanBinary,
+      [
+        '--ips',
+        ips.join(','),
+        '--timeout-ms',
+        String(opts.timeoutMs),
+        '--concurrency',
+        String(opts.concurrency),
+        '--json',
+      ],
+      timeoutMs,
+    );
+    if (res.code !== 0) {
+      throw new Error(`sidecar exited ${res.code}: ${res.stderr.slice(0, 200)}`);
+    }
+    const byIp = parseScanOutput(res.stdout);
+    // Every requested ip gets an entry — a host the sidecar omitted counts as
+    // unreachable, matching the system-ping loop's guarantee.
+    const results = new Map<string, SweepResult>();
+    for (const ip of ips) {
+      results.set(ip, byIp.get(ip) ?? { reachable: false, latencyMs: null });
+    }
     return results;
   }
 }
